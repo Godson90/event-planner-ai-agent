@@ -1,0 +1,22 @@
+{
+  "name": "Cherry Valley Hotel",
+  "address": "2299 Cherry Valley Rd SE",
+  "city": "Newark",
+  "capacity": 800,
+  "venue_type": "Hotel",
+  "availability": "Available on May 20, 2026",
+  "estimated_cost": "Under $10,000",
+  "facilities": [
+    "Full A/V capabilities",
+    "On-site catering with customizable menus",
+    "Free high-speed Internet throughout meeting areas",
+    "Dedicated event planning support"
+  ],
+  "accessibility": "Event spaces designed with accessibility in mind, along with a hotel layout that is easy to navigate.",
+  "parking": "Free parking available on-site.",
+  "contact_name": null,
+  "contact_phone": "740-788-1200",
+  "contact_email": null,
+  "booking_status": "To be confirmed upon request",
+  "recommendation_reason": "Ideal choice due to comprehensive facilities and capacity for various size gatherings."
+}

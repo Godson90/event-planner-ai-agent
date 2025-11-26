@@ -1,0 +1,24 @@
+pydantic
+# Core dependencies
+crewai
+flask
+werkzeug
+python-dotenv
+mcp
+
+# Database
+flask-sqlalchemy>=3.0.0
+flask-migrate>=4.0.0
+email-validator>=2.0.0
+
+# For rich terminal output (already used in Event_Planner_Crew.py)
+rich
+
+# For document generation
+python-docx
+markdown2
+reportlab
+
+# Optional: For production deployment
+# gunicorn
+# psycopg2-binary  # For PostgreSQL

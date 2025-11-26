@@ -1,0 +1,264 @@
+plan_task:
+  description: >
+    1) Prioritize the latest trends, key players, and noteworthy news on {topic}
+    2) Identify the target audience and their interests/pain points
+    3) Develop a detailed content outline (intro, key points, call to action)
+    4) Include SEO keywords and relevant data/sources (links if available)
+  expected_output: >
+    A comprehensive content plan with: outline, audience analysis,SEO keywords, and a sources list
+
+write_task:
+  description: >
+    Using the content plan, draft a compelling blog post on {topic}.
+    - Incorporate SEO keywords naturally.
+    - Use clear section headings/subtitles.
+    - Structure: engaging introduction, insightful body, crisp conclusion.
+    - Proofread for grammar and brand voice alignment.
+  expected_output: >
+    A well-written Markdown blog post, publication-ready. Each section should have 2–3 paragraphs.
+
+edit_task:
+  description: >
+   Edit the draft for clarity, grammar, factual accuracy, and brand voice
+   Tighten phrasing and fix any structural issues
+  expected_output: >
+   A polished Markdown article, publication-ready;each section with 2–3 cohesive paragraphs
+
+inquiry_task:
+  description: >
+    {customer} just reached out with a super important ask:{inquiry}
+    {person} from {customer} is the one that reached out.
+    Make sure to use everything you know to provide the best support possible.
+    You must strive to provide a complete and accurate response to the customer's inquiry.
+    No Hallucinations.
+  expected_output: >
+    A detailed, informative response to the customer's inquiry that addresses
+    all aspects of their question.The response should include references
+    to everything you used to find the answer,Excluding external data or solutions.
+    Ensure the answer is complete,leaving no questions unanswered, and maintain a helpful and friendly
+    tone throughout
+
+quality_assurance_task:
+  description: >
+    Review the response drafted by the Senior Support Representative for {customer}'s inquiry.
+    Ensure that the answer is comprehensive, accurate, and adheres to the high-quality standards expected for 
+    customer support.Verify that all parts of the customer's inquiry have been addressed thoroughly, 
+    with a helpful and friendly tone.
+    Check for references and sources used to find the information,ensuring the response is well-supported 
+    and leaves no questions unanswered.
+  expected_output: >
+    A final, detailed, summarized, and informative response ready to be sent to the customer.
+    This response should fully address the customer's inquiry, incorporating all relevant feedback and improvements.
+    Don't be too formal, we are a chill and cool company but maintain a professional and friendly tone throughout.
+
+lead_profiling_task:
+    description: >
+      Conduct an in-depth analysis of {lead_name},a company in the {industry} sector 
+      that recently showed interest in our solutions.Utilize all available data sources
+      to compile a detailed profile,focusing on key decision-makers, recent business 
+      developments, and potential needs that align with our offerings.
+      This task is crucial for tailoring our engagement strategy effectively.
+      Don't make assumptions and only use information you absolutely sure about.
+    expected_output: >
+      A comprehensive report on {lead_name},including company background,
+      key personnel, recent milestones, and identified needs.Highlight potential areas where
+      our solutions can provide value,and suggest personalized engagement strategies.
+
+personalized_outreach_task:
+  description: >
+    Using the insights gathered from the lead profiling report on {lead_name},
+    craft a personalized outreach campaign aimed at {key_decision_maker},the {position} of {lead_name}.
+    The campaign should address their recent {milestone} and how our solutions can support their goals. 
+    Your communication must resonate with {lead_name}'s company culture and values,
+    demonstrating a deep understanding of their business and needs.Don't make assumptions and only 
+    use information you absolutely sure about.
+  expected_output: >
+    A series of personalized email drafts tailored to {lead_name},specifically targeting {key_decision_maker}.
+    Each draft should include a compelling narrative that connects our solutions
+    with their recent achievements and future goals.Ensure the tone is engaging, professional,
+    and aligned with {lead_name}'s corporate identity.Finally select the best of the series of email drafts.
+
+venue_task:
+  description: >
+    Find ONE best-fit venue in {event_city} for {event_topic} that STRICTLY fits within the ${budget}
+    total budget. The venue must accommodate {expected_participants} attendees and be available on
+    {tentative_date}. Optimize for capacity, accessibility, location convenience, and basic risk
+    factors (e.g., weather exposure for outdoor venues, limited parking, noise restrictions).
+
+    CRITICAL: If budget is $0 or clearly insufficient for {event_city}, respond with ONLY:
+    "Sorry, I couldn't find a location within your budget. Please try with a realistic budget higher
+    than ${budget}."
+
+    The venue rental should be approximately 40–50% of the total ${budget} to leave room for catering,
+    equipment, and contingency. Search for real venues with verifiable pricing from credible sources.
+    Be factual and honest about constraints.
+  expected_output: >
+    A venue report in markdown format with EXACT pricing:
+
+    ## Event Location
+    [Venue Name]
+    [Full Address]
+
+    1–2 paragraphs describing the venue, how it supports the event format, and why it fits the budget.
+
+    ## Venue Details
+    - Capacity: [number] attendees
+    - Facilities: [list facilities]
+    - Parking and accessibility
+    - Available on {tentative_date}
+    - Notable constraints or risks (e.g., weather, noise, loading access)
+
+    ## Pricing
+    - Venue rental cost: $[exact amount]
+    - What's included
+    - Additional fees (if any)
+
+    ## Contact Information
+    - Phone: [number]
+    - Email: [email]
+    - Website: [url]
+
+    IF no venue is found within budget, return ONLY:
+    "Sorry, I couldn't find a location within your budget. Please try with a realistic budget."  
+
+marketing_task:
+  description: >
+    Develop a comprehensive, phased marketing strategy for {event_topic} in {event_city} aimed at
+    attracting and engaging {expected_participants} potential attendees. Plan digital and offline
+    marketing channels to maximize visibility within the approved {budget}. Structure the plan into pre-event,
+    event-day, and post-event activities, ensuring all communication aligns with the {event_description}, {venue_type}, and overall event branding.
+  expected_output: >
+    A comprehensive marketing strategy in markdown format with clear, engaging paragraphs:
+
+    Start with an executive summary paragraph introducing the overall marketing approach.
+
+    Use ## Campaign Overview section with 2–3 paragraphs describing objectives and target audience.
+
+    Use ## Marketing Channels section with paragraphs for each channel category (digital, social,
+    traditional) and clearly distinguish pre-event, event-day, and post-event tactics.
+
+    Use ## Content Strategy section describing the messaging and creative approach in paragraphs.
+
+    Use ## Budget Allocation section with a clear breakdown in paragraph form, explaining how much of
+    the {budget} is allocated to each major channel or phase.
+
+    Use ## Timeline & Milestones section with key dates and phases (pre-event, event day, post-event).
+
+    Use ## Success Metrics section describing how to measure campaign effectiveness.
+
+    End with a compelling conclusion paragraph. Use bullet points (-) sparingly for lists within sections.  
+
+logistic_task:
+  description: >
+    You received venue information with pricing from the previous task. Total budget is ${budget}.
+    Calculate remaining budget after venue cost. Find ONE catering service and ONE equipment rental
+    company in {event_city} for {expected_participants} people that fit STRICTLY within the remaining
+    budget.
+
+    Allocate remaining budget approximately as follows: ~35–40% catering, ~10–15% equipment, and
+    ~5–10% contingency buffer. Use REAL vendors with REALISTIC pricing based on credible sources.
+    If insufficient budget remains, state clearly that the budget is inadequate and suggest practical
+    adjustments (e.g., reduce guest count, change menu style, select a simpler equipment package).
+  expected_output: >
+    Complete event plan in markdown:
+
+    FIRST, include ALL venue information from previous task (Event Location, Venue Details, Pricing,
+    Contact Information).
+
+    THEN add:
+
+    ## Catering Service
+    Brief intro, then:
+    - Company name
+    - Phone number
+    - Email address
+    - Website
+    - Services offered
+    - Estimated cost: $[exact amount] for {expected_participants} people
+
+    ## Equipment & Rentals
+    Brief intro, then:
+    - Company name
+    - Phone number
+    - Email address
+    - Website
+    - Equipment available
+    - Estimated cost: $[exact amount]
+
+    ## Budget Breakdown
+    - Venue: $[amount from venue task]
+    - Catering: $[amount]
+    - Equipment: $[amount]
+    - Contingency / Buffer: $[amount]
+    - **Total: $[sum] of ${budget}**
+
+    ## Risk & Contingency Plan
+    1–2 short paragraphs summarizing key risks (e.g., vendor availability, weather, equipment failure)
+    and the practical contingency approaches (backup vendors, simplified setup, schedule adjustments).
+
+    IF insufficient budget, add: "Note: The remaining budget may not cover all services. Consider
+    increasing total budget or choosing a less expensive venue."
+
+vendor_outreach_task:
+  description: >
+    Create a professional vendor outreach guide for the event organizer with ONE example email template
+    and key tips for securing vendors in {event_city} for {event_topic} on {tentative_date}, including
+    guidance for negotiating within the {budget} and lining up backup vendors for critical services.
+  expected_output: >
+    A comprehensive vendor outreach guide in markdown format with practical, actionable content:
+
+    Start with an introduction paragraph explaining the importance of effective vendor communication.
+
+    Use ## Outreach Strategy section with 2–3 paragraphs covering:
+    - Best times to contact vendors
+    - Recommended lead time before the event
+    - Key information to prepare before reaching out
+
+    Use ## Email Template section with a complete, professional email in a markdown code block
+
+    Use ## Negotiation Best Practices section with paragraphs explaining effective negotiation approaches,
+    how to stay within {budget}, and how to compare quotes from multiple vendors.
+
+    Use ## Key Questions to Ask section with important vendor questions explained in context.
+
+    Use ## Follow-Up Strategy section describing how to maintain vendor relationships.
+
+    Use ## Contingency & Backup Vendors section describing how to identify and warm up backup providers
+    in case primary vendors are unavailable or cancel.
+
+    End with a confidence-building conclusion paragraph. Use bullet points (-) within sections as needed.  
+
+    
+research_task:
+  description: >
+    Analyze the job posting URL provided ({job_posting_url}) to extract key skills, experiences, 
+    and qualifications required. Use the tools to gather content and identify and categorize the requirements.
+  expected_output: >
+    A structured list of job requirements, including necessary skills, qualifications, and experiences.
+
+profile_task:
+  description : >
+    Compile a detailed personal and professional profile using the GitHub ({github_url}) URLs,
+    linkedin ({linkedin_url}) URLs,and personal write-up({personal_writeup}). Utilize tools to extract and 
+    synthesize information from these sources.
+  expected_output: >
+    A comprehensive profile document that includes skills,project experiences, contributions, interests, and 
+    communication style.
+
+resume_strategy_task:
+  description: >
+    Using the profile and job requirements obtained from previous tasks, tailor the resume to highlight the most 
+    relevant areas. Employ tools to adjust and enhance the resume content. Make sure this is the best resume even but 
+    don't make up any information. Update every section,including the initial summary, work experience, skills, 
+    and education. All to better reflect the candidates abilities and how it matches the job posting.
+  expected_output: >
+    An updated resume that effectively highlights the candidate's qualifications and experiences relevant to the job.
+
+interview_preparation_task :
+  description: >
+    Create a set of potential interview questions and talking points based on the tailored resume and job 
+    requirements.Utilize tools to generate relevant questions and discussion points. 
+    Make sure to use these question and talking points to help the candidate highlight the main points of the resume 
+    and how it matches the job posting.
+  expected_output: >
+    A document containing key questions and talking points that the candidate should prepare for the initial interview.

@@ -1,0 +1,13 @@
+{
+  "name": "playwright-mcp-server",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Simple Playwright-based browser control server for Event Planner UI tests.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "playwright": "^1.49.0"
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "task_id": "429ef672-4603-4212-a44e-5640b481ecfe",
+  "event_details": {
+    "event_topic": "IT summit",
+    "event_description": "Summit with IT leaders and Cybersecurity personnels",
+    "event_city": "New York , NY",
+    "tentative_date": "2026-01-24",
+    "expected_participants": 124,
+    "budget": 2,
+    "venue_type": "Hotel Ballroom"
+  },
+  "result": "I'm sorry, but I'm unable to provide the requested information at this time as I cannot access the necessary tools or data. Please consult local resources or search online for venues, catering services, and equipment rental companies in New York, NY that can accommodate your event for 124 people within your budget.",
+  "venue_data": null,
+  "created_at": "2025-11-17T11:19:42.128247",
+  "expires_at": "2025-12-17T11:19:42.128252"
+}

@@ -1,0 +1,1637 @@
+"""
+Flask web application for Event Planner Crew.
+Provides a simple web interface to interact with the event planning AI agents.
+"""
+import os
+import json
+import uuid
+import threading
+from datetime import datetime, timedelta
+from typing import Dict, Any, Optional, List
+from functools import wraps
+import time
+import re
+import secrets
+import hmac
+from urllib.parse import urlparse
+
+from flask import Flask, render_template, request, jsonify, send_from_directory, session, redirect, url_for, Response, stream_with_context
+from flask_migrate import Migrate
+from werkzeug.exceptions import BadRequest
+from werkzeug.security import check_password_hash, generate_password_hash
+from dotenv import load_dotenv
+from email_validator import validate_email, EmailNotValidError
+
+# Load environment variables from .env file
+load_dotenv()
+
+# Verify OpenAI API key is set
+if not os.getenv('OPENAI_API_KEY'):
+    print("\n" + "="*60)
+    print("ERROR: OPENAI_API_KEY not found!")
+    print("="*60)
+    print("\nPlease follow these steps:")
+    print("1. Copy .env.example to .env")
+    print("2. Add your OpenAI API key to the .env file")
+    print("3. Restart the application")
+    print("\nExample:")
+    print("  OPENAI_API_KEY=sk-your-actual-key-here")
+    print("\n" + "="*60 + "\n")
+    raise RuntimeError("OPENAI_API_KEY environment variable is required")
+
+# Import database models
+from models import db, User, Event
+
+# Import from src modules
+from src.crews.event_planner.crew import (
+    initialize_crew,
+    run_event_crew,
+    validate_event_details,
+    load_venue_details
+)
+from src.crews.event_planner.follow_up import (
+    ConversationTurn,
+    generate_follow_up_answer,
+)
+from src.tools.perplexity_mcp import PerplexityMCPVenueSearchTool
+from src.utils.document_generator import generate_documents
+from src.utils.logger import LOGGER
+from src.utils.email_sender import send_email
+
+SECRET_KEY = os.getenv('SECRET_KEY')
+if not SECRET_KEY:
+    raise RuntimeError("SECRET_KEY environment variable is required")
+
+# Admin password used for privileged authentication (e.g., tests or admin access)
+ADMIN_PASSWORD = os.getenv('ADMIN_PASSWORD', 'admin123')
+ENABLE_ADMIN_MASTER_PASSWORD = os.getenv('ENABLE_ADMIN_MASTER_PASSWORD', 'false').lower() in (
+    '1', 'true', 'yes', 'on'
+)
+FLASK_ENV = os.getenv('FLASK_ENV', 'development')
+
+app = Flask(__name__, static_folder='static', static_url_path='/static')
+app.secret_key = SECRET_KEY
+
+# Database configuration
+DATABASE_URL = os.getenv('DATABASE_URL', 'sqlite:///crewai_events.db')
+app.config['SQLALCHEMY_DATABASE_URI'] = DATABASE_URL
+app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
+app.config['SQLALCHEMY_ENGINE_OPTIONS'] = {
+    'pool_pre_ping': True,
+    'pool_recycle': 300,
+}
+
+# Initialize database and migrations
+db.init_app(app)
+migrate = Migrate(app, db)
+
+# Allow secure cookie behavior to be controlled via environment for dev vs prod.
+# In production you should set SESSION_COOKIE_SECURE=true and
+# SESSION_COOKIE_SAMESITE=Strict so that cookies are only sent over HTTPS
+# and not attached to most cross-site requests.
+session_cookie_secure = os.getenv('SESSION_COOKIE_SECURE', 'false').lower() == 'true'
+session_cookie_samesite = os.getenv('SESSION_COOKIE_SAMESITE', 'Strict')
+
+app.config.update(
+    SESSION_COOKIE_SECURE=session_cookie_secure,
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE=session_cookie_samesite,
+    # Limit maximum request body size to reduce DoS risk (approx. 2 MB)
+    MAX_CONTENT_LENGTH=int(os.getenv('MAX_CONTENT_LENGTH', 2 * 1024 * 1024)),
+)
+
+# Short, explicit session lifetime (30 minutes by default).
+app.permanent_session_lifetime = timedelta(
+    seconds=int(os.getenv('SESSION_LIFETIME_SECONDS', 30 * 60))
+)
+
+logger = LOGGER
+# In-memory storage for task status (use Redis/DB for production)
+tasks: Dict[str, Dict[str, Any]] = {}
+
+# History storage directory
+HISTORY_DIR = 'event_history'
+os.makedirs(HISTORY_DIR, exist_ok=True)
+
+# Simple validation for task IDs (UUID v4 format)
+TASK_ID_RE = re.compile(r'^[a-f0-9-]{36}$')
+
+# Simple in-memory login rate limiting: max N attempts per window per IP
+LOGIN_ATTEMPTS: Dict[str, Dict[str, Any]] = {}
+LOGIN_MAX_ATTEMPTS = 5
+LOGIN_WINDOW_SECONDS = 60
+
+# Simple in-memory forgot-password rate limiting per IP
+FORGOT_PASSWORD_ATTEMPTS: Dict[str, Dict[str, Any]] = {}
+FORGOT_PASSWORD_MAX_ATTEMPTS = 5
+FORGOT_PASSWORD_WINDOW_SECONDS = 300
+
+
+def validate_task_id(task_id: str) -> bool:
+    """Validate that the task_id looks like a UUIDv4 string."""
+    return bool(TASK_ID_RE.match(task_id))
+
+
+# Authentication decorator
+def login_required(f):
+    @wraps(f)
+    def decorated_function(*args, **kwargs):
+        if 'logged_in' not in session:
+            return jsonify({
+                'success': False,
+                'error': 'Authentication required',
+            }), 401
+        return f(*args, **kwargs)
+    return decorated_function
+
+
+def _success_response(message: str, data: Optional[Dict[str, Any]] = None, status_code: int = 200):
+    """Helper for standardized success responses from JSON APIs."""
+    payload: Dict[str, Any] = {
+        'success': True,
+        'message': message,
+    }
+    if data is not None:
+        payload['data'] = data
+    return jsonify(payload), status_code
+
+
+def _error_response(
+    error: str,
+    *,
+    field_errors: Optional[Dict[str, str]] = None,
+    status_code: int = 400,
+):
+    """Helper for standardized error responses from JSON APIs."""
+    payload: Dict[str, Any] = {
+        'success': False,
+        'error': error,
+    }
+    if field_errors:
+        payload['field_errors'] = field_errors
+    return jsonify(payload), status_code
+
+
+def _get_csrf_token() -> str:
+    """Return a per-session CSRF token, creating one if necessary."""
+    token = session.get('csrf_token')
+    if not token:
+        token = secrets.token_urlsafe(32)
+        session['csrf_token'] = token
+    return token
+
+
+def _is_safe_origin() -> bool:
+    """Validate that the request Origin/Referer matches this server.
+
+    This provides a lightweight CSRF defence for session-authenticated
+    JSON endpoints without requiring explicit CSRF tokens.
+    """
+    # Only enforce for requests that carry a session cookie
+    cookie_name = app.config.get('SESSION_COOKIE_NAME', 'session')
+    if not request.cookies.get(cookie_name):
+        return True
+
+    origin = request.headers.get("Origin") or ""
+    referrer = request.headers.get("Referer") or ""
+
+    # If both headers are missing, be conservative and reject
+    header_value = origin or referrer
+    if not header_value:
+        return False
+
+    try:
+        parsed = urlparse(header_value)
+    except Exception:
+        return False
+
+    # Compare scheme and netloc to the server's expected host
+    server_host = os.getenv("APP_EXTERNAL_HOST") or request.host
+    server_scheme = os.getenv("APP_EXTERNAL_SCHEME", "https" if session_cookie_secure else "http")
+
+    if not parsed.scheme or not parsed.netloc:
+        return False
+
+    # Normalize localhost and 127.0.0.1 for development environments
+    def normalize_host(host: str) -> str:
+        """Normalize localhost and 127.0.0.1 to a canonical form."""
+        if host.startswith('localhost:') or host == 'localhost':
+            return host.replace('localhost', '127.0.0.1')
+        return host
+
+    normalized_parsed = normalize_host(parsed.netloc)
+    normalized_server = normalize_host(server_host)
+
+    return parsed.scheme == server_scheme and normalized_parsed == normalized_server
+
+
+def csrf_protect(f):
+    """Decorator to block cross-site POST/DELETE requests.
+
+    Uses Origin/Referer checks and, when provided, validates an explicit
+    X-CSRF-Token header against a per-session token. If the header is not
+    present, only the origin check is enforced to remain backward compatible.
+    """
+    @wraps(f)
+    def wrapper(*args, **kwargs):
+        if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+            if not _is_safe_origin():
+                return jsonify({
+                    "success": False,
+                    "error": "Cross-site request blocked by CSRF protection",
+                }), 403
+
+            # Optional token-based CSRF: if the client sends a token header,
+            # require that it matches the per-session token.
+            header_token = request.headers.get("X-CSRF-Token")
+            if header_token is not None:
+                session_token = session.get("csrf_token")
+                if not session_token or not hmac.compare_digest(header_token, session_token):
+                    return jsonify({
+                        "success": False,
+                        "error": "Invalid CSRF token",
+                    }), 403
+        return f(*args, **kwargs)
+
+    return wrapper
+
+
+def save_to_history(task_id: str, event_details: Dict[str, Any], result: str, venue_data: Optional[Dict], user_id: int) -> None:
+    """Save event to database.
+    
+    Args:
+        task_id: Unique task identifier
+        event_details: Event information dictionary
+        result: Event planning result in markdown format
+        venue_data: Venue data dictionary
+        user_id: ID of the user who created the event
+    """
+    try:
+        if not user_id:
+            logger.error(f"Cannot save event {task_id}: No user_id provided")
+            return
+        
+        # Parse tentative_date if present
+        tentative_date = None
+        if event_details.get('tentative_date'):
+            try:
+                tentative_date = datetime.strptime(event_details['tentative_date'], '%Y-%m-%d').date()
+            except ValueError:
+                logger.warning(f"Invalid date format for task {task_id}")
+        
+        # Create event record
+        event = Event(
+            task_id=task_id,
+            user_id=user_id,
+            event_topic=event_details.get('event_topic', ''),
+            event_description=event_details.get('event_description'),
+            event_city=event_details.get('event_city'),
+            tentative_date=tentative_date,
+            expected_participants=event_details.get('expected_participants'),
+            budget=event_details.get('budget'),
+            venue_type=event_details.get('venue_type'),
+            result=result
+        )
+        
+        # Set venue data as JSON
+        event.set_venue_data(venue_data)
+        
+        db.session.add(event)
+        db.session.commit()
+        
+        logger.info(f"Event {task_id} saved to database for user {user_id}")
+    except Exception as e:
+        db.session.rollback()
+        logger.error(f"Error saving event {task_id} to database: {e}", exc_info=True)
+
+
+def cleanup_old_history() -> None:
+    """Remove expired events from database."""
+    try:
+        now = datetime.utcnow()
+        expired_events = Event.query.filter(Event.expires_at < now).all()
+        
+        for event in expired_events:
+            db.session.delete(event)
+            logger.info(f"Removed expired event: {event.task_id}")
+        
+        if expired_events:
+            db.session.commit()
+            logger.info(f"Cleaned up {len(expired_events)} expired events")
+    except Exception as e:
+        db.session.rollback()
+        logger.error(f"Error cleaning up expired events: {e}", exc_info=True)
+
+
+def get_history_list() -> List[Dict[str, Any]]:
+    """Get list of events for current user from database."""
+    try:
+        # Get current user from session
+        user_id = session.get('user_id')
+        if not user_id:
+            logger.warning("Cannot get history: No user_id in session")
+            return []
+        
+        # Query events for this user, ordered by created_at descending
+        events = Event.query.filter_by(user_id=user_id).order_by(Event.created_at.desc()).all()
+        
+        # Convert to dict format expected by frontend
+        return [
+            {
+                'task_id': event.task_id,
+                'event_topic': event.event_topic,
+                'event_city': event.event_city or 'Unknown',
+                'tentative_date': event.tentative_date.isoformat() if event.tentative_date else 'Unknown',
+                'created_at': event.created_at.isoformat() if event.created_at else datetime.now().isoformat()
+            }
+            for event in events
+        ]
+    except Exception as e:
+        logger.error(f"Error getting history list: {e}", exc_info=True)
+        return []
+
+
+def add_stream_message(task_id: str, content: str, message_type: str = 'status') -> None:
+    """Add a streaming message to the task's message queue."""
+    if task_id in tasks:
+        if 'messages' not in tasks[task_id]:
+            tasks[task_id]['messages'] = []
+        tasks[task_id]['messages'].append({
+            'timestamp': datetime.now().isoformat(),
+            'content': content,
+            'type': message_type
+        })
+
+
+def run_crew_async(task_id: str, event_details: Dict[str, Any], user_id: int) -> None:
+    """
+    Run the event planning crew asynchronously in a background thread.
+
+    Args:
+        task_id: Unique identifier for this task
+        event_details: Event information dictionary
+        user_id: ID of the user who initiated this task
+    """
+    try:
+        tasks[task_id]['status'] = 'running'
+        tasks[task_id]['message'] = 'Initializing AI agents...'
+        add_stream_message(task_id, '🚀 Starting event planning process...', 'status')
+        logger.info(f"Task {task_id}: Starting event planning")
+
+        # Initialize crew
+        tasks[task_id]['message'] = 'AI agents finding venue and services...'
+        add_stream_message(task_id, '🤖 Initializing AI agents...', 'status')
+        add_stream_message(task_id, '✅ Venue Location Specialist activated', 'status')
+        add_stream_message(task_id, '✅ Event Services Coordinator activated', 'status')
+        crew, agents, task_manager = initialize_crew()
+
+        # Run crew workflow
+        tasks[task_id]['message'] = 'Finding venue and service providers...'
+        add_stream_message(task_id, f'📍 Searching for venues in {event_details.get("event_city", "your city")}...', 'status')
+        add_stream_message(task_id, f'🍽️ Finding catering and equipment providers...', 'status')
+        add_stream_message(task_id, '📞 Gathering contact information and pricing...', 'status')
+
+        # Get result in markdown format first (crew runs once)
+        markdown_result = run_event_crew(crew, event_details, output_format='markdown')
+
+        # Convert to HTML for streaming display
+        from src.utils.markdown_to_html import markdown_to_html
+        html_result = markdown_to_html(markdown_result)
+
+        # Load venue details if available
+        add_stream_message(task_id, '📋 Compiling venue and service details...', 'status')
+        venue_data = load_venue_details('venue_details.json')
+
+        # Stream the HTML result incrementally
+        add_stream_message(task_id, '✍️ Preparing venue and service provider details...', 'status')
+
+        # Split HTML by block-level tags for incremental streaming
+        import re
+
+        # Find all complete HTML blocks (paragraph, heading, or list)
+        pattern = r'(<h[123]>.*?</h[123]>|<p>.*?</p>|<ul>.*?</ul>)'
+        blocks = re.findall(pattern, html_result, re.DOTALL)
+
+        if blocks:
+            # Stream each HTML block separately
+            for block in blocks:
+                if block.strip():
+                    add_stream_message(task_id, block, 'content')
+                    time.sleep(0.1)
+        else:
+            # Fallback: stream entire result
+            add_stream_message(task_id, html_result, 'content')
+
+        # Generate documents in DOCX format using markdown version
+        add_stream_message(task_id, '📄 Generating downloadable documents...', 'status')
+        base_filename = f"event_plan_{task_id}"
+        generated_files = generate_documents(
+            content=markdown_result,
+            base_filename=base_filename,
+            formats=['docx'],
+            venue_data=venue_data
+        )
+
+        # Save to history (use markdown for storage)
+        with app.app_context():
+            save_to_history(task_id, event_details, markdown_result, venue_data, user_id)
+
+        # Update task status
+        add_stream_message(task_id, '🎉 Event planning completed successfully!', 'status')
+        tasks[task_id]['status'] = 'completed'
+        tasks[task_id]['result'] = markdown_result
+        tasks[task_id]['venue_data'] = venue_data
+        tasks[task_id]['generated_files'] = generated_files
+        tasks[task_id]['message'] = 'Event planning completed successfully!'
+
+        logger.info(f"Task {task_id}: Completed successfully")
+
+    except Exception as e:
+        error_msg = str(e)
+        tasks[task_id]['status'] = 'failed'
+        tasks[task_id]['error'] = error_msg
+        tasks[task_id]['message'] = f'Error: {error_msg}'
+        logger.error(f"Task {task_id}: Failed - {error_msg}", exc_info=True)
+
+
+@app.route('/')
+def index():
+    """Redirect to login if not authenticated, otherwise serve main page."""
+    if 'logged_in' not in session:
+        return redirect(url_for('login_page'))
+    return send_from_directory('static', 'index.html')
+
+
+@app.route('/login')
+def login_page():
+    """Serve login page."""
+    if 'logged_in' in session:
+        return redirect(url_for('index'))
+    return send_from_directory('static', 'login.html')
+
+
+@app.route('/signup')
+def signup_page():
+    """Serve signup page."""
+    if 'logged_in' in session:
+        return redirect(url_for('index'))
+    return send_from_directory('static', 'signup.html')
+
+
+@app.route('/forgot-password', methods=['GET', 'POST'])
+def forgot_password_page():
+    """Serve forgot-password page and handle form submissions for unauthenticated users."""
+    if 'logged_in' in session:
+        return redirect(url_for('index'))
+
+    if request.method == 'GET':
+        return send_from_directory('static', 'forgot_password.html')
+
+    # POST: handle HTML form submissions (non-JS fallback) using the same
+    # semantics as the JSON API: always return a generic success message,
+    # do not reveal whether the email exists, and apply basic rate-limiting.
+    ip = request.remote_addr or 'unknown'
+    now = time.time()
+
+    attempt_info = FORGOT_PASSWORD_ATTEMPTS.get(ip)
+    if attempt_info is None or now >= attempt_info.get('reset_at', 0):
+        attempt_info = {'count': 0, 'reset_at': now + FORGOT_PASSWORD_WINDOW_SECONDS}
+        FORGOT_PASSWORD_ATTEMPTS[ip] = attempt_info
+
+    if attempt_info['count'] >= FORGOT_PASSWORD_MAX_ATTEMPTS:
+        logger.warning("Forgot-password (HTML) rate limit exceeded for IP: %s", ip)
+        return _success_response(
+            'If an account with that email exists, you will receive a password reset link shortly.',
+        )
+
+    email = (request.form.get('email') or '').strip()
+
+    if not email:
+        attempt_info['count'] += 1
+        return _success_response(
+            'If an account with that email exists, you will receive a password reset link shortly.',
+        )
+
+    user = User.query.filter_by(email=email).first()
+
+    if user and user.is_active:
+        try:
+            raw_token = secrets.token_urlsafe(32)
+            user.set_reset_token(raw_token)
+
+            external_host = os.getenv('APP_EXTERNAL_HOST')
+            external_scheme = os.getenv(
+                'APP_EXTERNAL_SCHEME',
+                'https' if session_cookie_secure else 'http',
+            )
+            if external_host:
+                base_url = f"{external_scheme}://{external_host}"
+            else:
+                base_url = request.host_url.rstrip('/')
+
+            reset_link = f"{base_url}/reset-password?token={raw_token}"
+
+            subject = 'Reset your Event Planner AI password'
+            text_body = (
+                f"Hi {user.username},\n\n"
+                "A password reset was requested for your Event Planner AI account. "
+                f"If you made this request, click the link below to reset your password:\n\n{reset_link}\n\n"
+                "If you did not request a password reset, you can safely ignore this email."
+            )
+
+            # Send email in background thread to avoid blocking the response
+            email_thread = threading.Thread(
+                target=send_email,
+                args=(user.email, subject, text_body),
+                daemon=True
+            )
+            email_thread.start()
+        except Exception as exc:  # noqa: BLE001
+            logger.error("Failed to process forgot-password (HTML) for %s: %s", email, exc, exc_info=True)
+
+    attempt_info['count'] += 1
+
+    return _success_response(
+        'If an account with that email exists, you will receive a password reset link shortly.',
+    )
+
+
+@app.route('/reset-password')
+def reset_password_page():
+    """Serve reset-password page (token is passed via query parameter)."""
+    if 'logged_in' in session:
+        return redirect(url_for('index'))
+    return send_from_directory('static', 'reset_password.html')
+
+
+@app.route('/api/signup', methods=['POST'])
+
+def signup():
+    """Handle user registration with a standardized JSON contract."""
+    try:
+        data = request.get_json(silent=True) or {}
+
+        username = (data.get('username') or '').strip()
+        email = (data.get('email') or '').strip()
+        password = data.get('password') or ''
+
+        field_errors: Dict[str, str] = {}
+
+        # Required fields
+        if not username:
+            field_errors['username'] = 'Username is required.'
+        if not email:
+            field_errors['email'] = 'Email is required.'
+        if not password:
+            field_errors['password'] = 'Password is required.'
+
+        # Username validation
+        if username and (len(username) < 3 or len(username) > 80):
+            field_errors['username'] = 'Username must be between 3 and 80 characters.'
+
+        # Email format validation
+        if email:
+            try:
+                email_info = validate_email(email, check_deliverability=False)
+                email = email_info.normalized
+            except EmailNotValidError as exc:  # noqa: BLE001
+                field_errors['email'] = f'Invalid email: {exc}'
+
+        # Password strength
+        if password and len(password) < 8:
+            field_errors['password'] = 'Password must be at least 8 characters long.'
+
+        if field_errors:
+            return _error_response(
+                'Validation failed.',
+                field_errors=field_errors,
+                status_code=400,
+            )
+
+        # Uniqueness checks
+        conflict_errors: Dict[str, str] = {}
+        if User.query.filter_by(username=username).first():
+            conflict_errors['username'] = 'Username is already taken.'
+        if User.query.filter_by(email=email).first():
+            conflict_errors['email'] = 'Email is already registered.'
+
+        if conflict_errors:
+            return _error_response(
+                'Account already exists with the provided information.',
+                field_errors=conflict_errors,
+                status_code=409,
+            )
+
+        # Create new user
+        new_user = User(username=username, email=email)
+        new_user.set_password(password)
+
+        db.session.add(new_user)
+        db.session.commit()
+
+        logger.info("New user registered: %s (id=%s)", username, new_user.id)
+
+        # Best-effort welcome email; failures are logged but do not block signup.
+        try:
+            welcome_subject = "Welcome to Event Planner AI"
+            welcome_text = (
+                f"Hi {username},\n\n"
+                "Thank you for signing up for Event Planner AI. You can now log in "
+                "and start planning events with the AI assistant.\n\n"
+                "If you did not create this account, you can ignore this email.\n"
+            )
+            # Send welcome email in background thread
+            email_thread = threading.Thread(
+                target=send_email,
+                args=(email, welcome_subject, welcome_text),
+                daemon=True
+            )
+            email_thread.start()
+        except Exception as exc:  # noqa: BLE001
+            logger.error("Failed to send welcome email to %s: %s", email, exc, exc_info=True)
+
+        return _success_response(
+            'Account created successfully. Please login.',
+            status_code=201,
+        )
+
+    except Exception as e:  # noqa: BLE001
+        db.session.rollback()
+        logger.error("Signup error: %s", e, exc_info=True)
+        return _error_response('An error occurred during registration.', status_code=500)
+
+
+@app.route('/api/login', methods=['POST'])
+def login():
+    """Handle login with database authentication and rate limiting."""
+    ip = request.remote_addr or 'unknown'
+    now = time.time()
+
+    # Initialize or reset window
+    attempt_info = LOGIN_ATTEMPTS.get(ip)
+    if attempt_info is None or now >= attempt_info.get('reset_at', 0):
+        attempt_info = {'count': 0, 'reset_at': now + LOGIN_WINDOW_SECONDS}
+        LOGIN_ATTEMPTS[ip] = attempt_info
+
+    # Check if IP is over the limit
+    if attempt_info['count'] >= LOGIN_MAX_ATTEMPTS:
+        logger.warning("Rate limit exceeded for IP: %s", ip)
+        return _error_response(
+            'Too many login attempts. Please try again later.',
+            status_code=429,
+        )
+
+    data = request.get_json() or {}
+    username = (data.get('username') or '').strip()
+    password = data.get('password') or ''
+
+    if not username or not password:
+        attempt_info['count'] += 1
+        field_errors: Dict[str, str] = {}
+        if not username:
+            field_errors['username'] = 'Username is required.'
+        if not password:
+            field_errors['password'] = 'Password is required.'
+        return _error_response(
+            'Username and password are required.',
+            field_errors=field_errors,
+            status_code=400,
+        )
+
+    # If the provided password matches the ADMIN_PASSWORD env var, allow login
+    # regardless of the stored user password. This path is intended for
+    # local testing only and is disabled in production by default.
+    if (
+        ENABLE_ADMIN_MASTER_PASSWORD
+        and FLASK_ENV != 'production'
+        and password == ADMIN_PASSWORD
+    ):
+        try:
+            user = User.query.filter_by(username=username).first()
+            if not user:
+                # Create a minimal user record on first use
+                user = User(
+                    username=username,
+                    email=f"{username}@example.invalid",
+                )
+                user.set_password(ADMIN_PASSWORD)
+                db.session.add(user)
+                db.session.commit()
+
+            if not user.is_active:
+                attempt_info['count'] += 1
+                return jsonify({'success': False, 'error': 'Account is inactive'}), 403
+
+            # On successful login, reset attempts for this IP
+            LOGIN_ATTEMPTS.pop(ip, None)
+
+            # Update last login timestamp
+            user.update_last_login()
+
+            # Set session
+            session['logged_in'] = True
+            session['user_id'] = user.id
+            session['username'] = user.username
+
+            logger.info(f"Admin password login for {username} (ID: {user.id}) from IP {ip}")
+            return jsonify({'success': True, 'message': 'Login successful'})
+        except Exception as e:
+            db.session.rollback()
+            logger.error(f"Admin password login error for {username}: {e}", exc_info=True)
+            attempt_info['count'] += 1
+            return jsonify({'success': False, 'error': 'Login failed'}), 500
+
+    # Fallback: normal username/password authentication
+    user = User.query.filter_by(username=username).first()
+
+    if user and user.is_active and user.check_password(password):
+        # On successful login, reset attempts for this IP
+        LOGIN_ATTEMPTS.pop(ip, None)
+
+        # Update last login timestamp
+        user.update_last_login()
+
+        # Set session
+        session['logged_in'] = True
+        session['user_id'] = user.id
+        session['username'] = user.username
+
+        logger.info("User %s (ID: %s) logged in from IP %s", username, user.id, ip)
+        return _success_response('Login successful.')
+
+    # Failed login: increment counter
+    attempt_info['count'] += 1
+    logger.warning("Failed login attempt for username: %s from IP %s", username, ip)
+    return _error_response('Invalid credentials.', status_code=401)
+
+
+@app.route('/api/logout', methods=['POST'])
+@csrf_protect
+def logout():
+    """Handle logout."""
+    username = session.get('username', 'Unknown')
+    session.clear()
+    logger.info("User %s logged out", username)
+    return _success_response('Logged out successfully.')
+
+
+@app.route('/api/forgot-password', methods=['POST'])
+def forgot_password():
+    """Handle password reset requests.
+
+    Always returns a generic success message to avoid leaking whether
+    an email address exists in the system.
+    """
+    ip = request.remote_addr or 'unknown'
+    now = time.time()
+
+    logger.info("/api/forgot-password: Request received from IP %s", ip)
+
+    # Simple per-IP rate limit for forgot-password
+    attempt_info = FORGOT_PASSWORD_ATTEMPTS.get(ip)
+    if attempt_info is None or now >= attempt_info.get('reset_at', 0):
+        attempt_info = {'count': 0, 'reset_at': now + FORGOT_PASSWORD_WINDOW_SECONDS}
+        FORGOT_PASSWORD_ATTEMPTS[ip] = attempt_info
+
+    logger.info("/api/forgot-password: Rate limit check passed for IP %s (count: %d)", ip, attempt_info['count'])
+
+    if attempt_info['count'] >= FORGOT_PASSWORD_MAX_ATTEMPTS:
+        logger.warning("/api/forgot-password: Rate limit exceeded for IP: %s", ip)
+        # Do not reveal that the rate limit was hit to the end user.
+        return _success_response(
+            'If an account with that email exists, you will receive a password reset link shortly.',
+        )
+
+    data = request.get_json(silent=True) or {}
+    email = (data.get('email') or '').strip()
+
+    if not email:
+        attempt_info['count'] += 1
+        return _success_response(
+            'If an account with that email exists, you will receive a password reset link shortly.',
+        )
+
+    user = User.query.filter_by(email=email).first()
+
+    if user and user.is_active:
+        try:
+            raw_token = secrets.token_urlsafe(32)
+            # Persist the hashed token and timestamp
+            user.set_reset_token(raw_token)
+
+            # Build external URL for reset
+            external_host = os.getenv('APP_EXTERNAL_HOST')
+            external_scheme = os.getenv(
+                'APP_EXTERNAL_SCHEME',
+                'https' if session_cookie_secure else 'http',
+            )
+            if external_host:
+                base_url = f"{external_scheme}://{external_host}"
+            else:
+                # request.host_url already includes scheme and host
+                base_url = request.host_url.rstrip('/')
+
+            reset_link = f"{base_url}/reset-password?token={raw_token}"
+
+            subject = 'Reset your Event Planner AI password'
+            text_body = (
+                f"Hi {user.username},\n\n"
+                "A password reset was requested for your Event Planner AI account. "
+                f"If you made this request, click the link below to reset your password:\n\n{reset_link}\n\n"
+                "If you did not request a password reset, you can safely ignore this email."
+            )
+            # Use format to safely inject the reset_link
+            text_body = text_body.format(reset_link=reset_link)
+
+            # Send email in background thread to avoid blocking the response
+            email_thread = threading.Thread(
+                target=send_email,
+                args=(user.email, subject, text_body),
+                daemon=True
+            )
+            email_thread.start()
+            logger.info("/api/forgot-password: Email thread started for %s", email)
+        except Exception as exc:  # noqa: BLE001
+            logger.error("Failed to process forgot-password for %s: %s", email, exc, exc_info=True)
+
+    attempt_info['count'] += 1
+
+    logger.info("/api/forgot-password: Returning success response (rate-limited: %s)", attempt_info['count'] > FORGOT_PASSWORD_MAX_ATTEMPTS)
+
+    return _success_response(
+        'If an account with that email exists, you will receive a password reset link shortly.',
+    )
+
+
+@app.route('/api/reset-password', methods=['POST'])
+@csrf_protect
+def reset_password():
+    """Reset user password using a one-time token with a standardized JSON contract."""
+    data = request.get_json(silent=True) or {}
+    raw_token = (data.get('token') or '').strip()
+    new_password = data.get('password') or ''
+    confirm_password = data.get('confirm_password') or ''
+
+    field_errors: Dict[str, str] = {}
+
+    if not raw_token:
+        field_errors['token'] = 'Reset token is required.'
+    if not new_password:
+        field_errors['password'] = 'Password is required.'
+    if not confirm_password:
+        field_errors['confirm_password'] = 'Password confirmation is required.'
+
+    if field_errors:
+        return _error_response('Validation failed.', field_errors=field_errors, status_code=400)
+
+    if len(new_password) < 8:
+        return _error_response(
+            'Validation failed.',
+            field_errors={'password': 'Password must be at least 8 characters long.'},
+            status_code=400,
+        )
+
+    if new_password != confirm_password:
+        return _error_response(
+            'Validation failed.',
+            field_errors={'confirm_password': 'Passwords do not match.'},
+            status_code=400,
+        )
+
+    # Find user with a matching, non-expired reset token
+    user = None
+    try:
+        # In practice there should be few users with active reset tokens
+        candidates = User.query.filter(User.password_reset_token.isnot(None)).all()
+        for candidate in candidates:
+            if candidate.verify_reset_token(raw_token, max_age_seconds=3600):
+                user = candidate
+                break
+    except Exception as exc:  # noqa: BLE001
+        logger.error('Error verifying reset token: %s', exc, exc_info=True)
+        return _error_response('Invalid or expired reset link.', status_code=400)
+
+    if not user:
+        return _error_response('Invalid or expired reset link.', status_code=400)
+
+    try:
+        user.set_password(new_password)
+        user.clear_reset_token()
+        logger.info('Password reset successful for user id=%s', user.id)
+    except Exception as exc:  # noqa: BLE001
+        logger.error('Failed to reset password for user id=%s: %s', user.id, exc, exc_info=True)
+        return _error_response('Failed to reset password.', status_code=500)
+
+    return _success_response(
+        'Your password has been reset. You can now log in with your new password.',
+    )
+
+
+@app.route('/api/history', methods=['GET'])
+@login_required
+def get_history():
+    """Get list of event history."""
+    events = get_history_list()
+    return jsonify({'success': True, 'events': events})
+
+
+@app.route('/api/history/<task_id>', methods=['GET', 'DELETE'])
+@login_required
+@csrf_protect
+def handle_history(task_id: str):
+    """Get or delete event history by task ID from database."""
+    if not validate_task_id(task_id):
+        return jsonify({'success': False, 'error': 'Invalid task ID'}), 400
+
+    # Get current user from session
+    user_id = session.get('user_id')
+    if not user_id:
+        return jsonify({'success': False, 'error': 'User not authenticated'}), 401
+
+    # Query event from database - ensure it belongs to current user
+    event = Event.query.filter_by(task_id=task_id, user_id=user_id).first()
+
+    if not event:
+        return jsonify({'success': False, 'error': 'Event not found'}), 404
+
+    if request.method == 'DELETE':
+        try:
+            db.session.delete(event)
+            db.session.commit()
+            logger.info(f"Deleted event {task_id} for user {user_id}")
+            return jsonify({'success': True, 'message': 'History deleted successfully'})
+        except Exception as e:
+            db.session.rollback()
+            logger.error(f"Failed to delete event {task_id}: {e}")
+            return jsonify({'success': False, 'error': str(e)}), 500
+
+    # GET request - return event details
+    try:
+        return jsonify({'success': True, 'data': event.to_dict(include_result=True)})
+    except Exception as e:
+        logger.error(f"Error reading event {task_id}: {e}")
+        return jsonify({'success': False, 'error': 'Failed to load event'}), 500
+
+
+@app.route('/api/event/<task_id>', methods=['GET'])
+@login_required
+def get_event(task_id: str):
+    """Get event details for viewing history content from database."""
+    if not validate_task_id(task_id):
+        return jsonify({'success': False, 'error': 'Invalid task ID'}), 400
+
+    # Get current user from session
+    user_id = session.get('user_id')
+    if not user_id:
+        return jsonify({'success': False, 'error': 'User not authenticated'}), 401
+
+    # Query event from database - ensure it belongs to current user
+    event = Event.query.filter_by(task_id=task_id, user_id=user_id).first()
+
+    if not event:
+        return jsonify({'success': False, 'error': 'Event not found'}), 404
+
+    try:
+        result = event.result or ''
+
+        # Remove triple backticks if present
+        if result.startswith('```') and result.endswith('```'):
+            result = result.strip('`').strip()
+
+        # Convert markdown to HTML for display
+        try:
+            from src.utils.markdown_to_html import markdown_to_html
+            html_result = markdown_to_html(result)
+        except Exception as conv_error:
+            logger.warning(f"Failed to convert markdown to HTML: {conv_error}. Using plain result.")
+            html_result = result
+
+        # Return the result and venue_data for display
+        return jsonify({
+            'success': True,
+            'result': html_result,
+            'venue_data': event.get_venue_data() or {},
+            'task_id': task_id
+        })
+    except Exception as e:
+        logger.error(f"Error loading event {task_id}: {e}", exc_info=True)
+        return jsonify({'success': False, 'error': f'Failed to load event: {str(e)}'}), 500
+
+
+@app.route('/api/plan-event', methods=['POST'])
+@login_required
+@csrf_protect
+def plan_event():
+    """
+    API endpoint to initiate event planning.
+
+    Request JSON:
+        {
+            "event_topic": str,
+            "event_description": str,
+            "event_city": str,
+            "tentative_date": str (YYYY-MM-DD),
+            "expected_participants": int,
+            "budget": int,
+            "venue_type": str
+        }
+
+    Returns:
+        JSON with task_id for status polling
+    """
+    try:
+        # Get event details from request
+        event_details = request.get_json()
+
+        if not event_details:
+            raise BadRequest("No event details provided")
+
+        # Validate required fields
+        validate_event_details(event_details)
+
+        # Validate date format
+        try:
+            datetime.strptime(event_details['tentative_date'], '%Y-%m-%d')
+        except ValueError:
+            raise BadRequest("Invalid date format. Use YYYY-MM-DD")
+
+        # Get user_id from session before starting background thread
+        user_id = session.get('user_id')
+        if not user_id:
+            return jsonify({
+                'success': False,
+                'error': 'User not authenticated'
+            }), 401
+
+        # Generate unique task ID
+        task_id = str(uuid.uuid4())
+
+        # Initialize task status
+        tasks[task_id] = {
+            'status': 'pending',
+            'message': 'Task queued',
+            'event_details': event_details,
+            'created_at': datetime.now().isoformat(),
+            'messages': []
+        }
+
+        # Start background thread
+        thread = threading.Thread(
+            target=run_crew_async,
+            args=(task_id, event_details, user_id),
+            daemon=True
+        )
+        thread.start()
+
+        logger.info(f"Task {task_id}: Created for event '{event_details.get('event_topic')}'")
+
+        return jsonify({
+            'success': True,
+            'task_id': task_id,
+            'message': 'Event planning initiated'
+        }), 202
+
+    except ValueError as e:
+        logger.warning(f"Validation error: {e}")
+        return jsonify({
+            'success': False,
+            'error': str(e)
+        }), 400
+    except BadRequest as e:
+        logger.warning(f"Bad request: {e}")
+        return jsonify({
+            'success': False,
+            'error': str(e.description)
+        }), 400
+    except Exception as e:
+        logger.error(f"Unexpected error in plan_event: {e}", exc_info=True)
+        return jsonify({
+            'success': False,
+            'error': 'An unexpected error occurred'
+        }), 500
+
+
+def _detect_mcp_search_scope(question: str) -> str | None:
+    """Heuristically detect when a follow-up needs fresh venue/vendor facts.
+
+    Returns a search_scope value suitable for PerplexityMCPVenueSearchTool
+    ("venue", "catering", "equipment", or "all") or None if we should
+    stay within the stored plan only.
+    """
+    q = question.lower()
+
+    # Obvious venue discovery / change requests
+    venue_keywords = [
+        "venue",
+        "location",
+        "place",
+        "space",
+        "hall",
+        "ballroom",
+        "conference center",
+        "hotel",
+        "another venue",
+        "different venue",
+        "new venue",
+    ]
+    # Catering-specific
+    catering_keywords = [
+        "cater",
+        "catering",
+        "food",
+        "menu",
+        "buffet",
+        "meal",
+        "drinks",
+        "bar service",
+    ]
+    # Equipment / AV
+    equipment_keywords = [
+        "equipment",
+        "a/v",
+        "av ",
+        "audio",
+        "sound system",
+        "speakers",
+        "lighting",
+        "projector",
+        "screen",
+        "rental",
+    ]
+
+    generic_discovery = ["find", "search", "recommend", "suggest", "vendor", "provider"]
+
+    def _contains_any(words: list[str]) -> bool:
+        return any(w in q for w in words)
+
+    # If the user is clearly asking for recommendations / discovery
+    if _contains_any(generic_discovery):
+        if _contains_any(venue_keywords) and not _contains_any(catering_keywords + equipment_keywords):
+            return "venue"
+        if _contains_any(catering_keywords) and not _contains_any(venue_keywords + equipment_keywords):
+            return "catering"
+        if _contains_any(equipment_keywords) and not _contains_any(venue_keywords + catering_keywords):
+            return "equipment"
+        # Mixed or generic vendor discovery
+        return "all"
+
+    # Direct domain mention without explicit "find/search" still counts
+    if _contains_any(venue_keywords):
+        return "venue"
+    if _contains_any(catering_keywords):
+        return "catering"
+    if _contains_any(equipment_keywords):
+        return "equipment"
+
+    # Simple fact-checking around prices / realism in this domain
+    fact_keywords = [
+        "realistic",
+        "current price",
+        "market rate",
+        "average cost",
+        "too expensive",
+        "too cheap",
+    ]
+    if _contains_any(fact_keywords) and (
+        _contains_any(venue_keywords)
+        or _contains_any(catering_keywords)
+        or _contains_any(equipment_keywords)
+    ):
+        return "all"
+
+    return None
+
+
+@app.route('/api/follow-up/<task_id>', methods=['POST'])
+@login_required
+@csrf_protect
+def follow_up(task_id: str):
+    """Handle follow-up questions about an existing event plan.
+
+    The answer is generated using the stored markdown plan and venue data
+    without re-running the full crew. Responses are streamed back over the
+    existing SSE channel via add_stream_message.
+    """
+    if not validate_task_id(task_id):
+        return jsonify({'success': False, 'error': 'Invalid task ID'}), 400
+
+    # Ensure user is authenticated and owns the event
+    user_id = session.get('user_id')
+    if not user_id:
+        return jsonify({'success': False, 'error': 'User not authenticated'}), 401
+
+    data = request.get_json() or {}
+    question = (data.get('question') or '').strip()
+    if not question:
+        return jsonify({'success': False, 'error': 'Question is required'}), 400
+
+    # Ensure we have a completed task and base context
+    event_for_hydration: Event | None = None
+    if task_id not in tasks:
+        # Try to hydrate from DB
+        event_for_hydration = Event.query.filter_by(task_id=task_id, user_id=user_id).first()
+        if not event_for_hydration:
+            return jsonify({'success': False, 'error': 'Event not found'}), 404
+
+        tasks[task_id] = {
+            'status': 'completed',
+            'message': 'Event planning completed successfully!',
+            'result': event_for_hydration.result or '',
+            'venue_data': event_for_hydration.get_venue_data() or {},
+            'messages': [],
+            'event_details': {
+                'event_topic': event_for_hydration.event_topic,
+                'event_description': event_for_hydration.event_description or '',
+                'event_city': event_for_hydration.event_city or '',
+                'tentative_date': event_for_hydration.tentative_date.isoformat()
+                if event_for_hydration.tentative_date
+                else '',
+                'expected_participants': event_for_hydration.expected_participants or 0,
+                'budget': event_for_hydration.budget or 0,
+                'venue_type': event_for_hydration.venue_type or '',
+            },
+        }
+
+    task_info = tasks[task_id]
+    if task_info.get('status') != 'completed':
+        return jsonify({
+            'success': False,
+            'error': 'Initial event planning is not completed yet',
+        }), 409
+
+    # Append user turn to in-memory conversation
+    history_raw = task_info.setdefault('conversation', [])
+    history: list[ConversationTurn] = []
+    for turn in history_raw:
+        try:
+            history.append(ConversationTurn(role=turn['role'], content=turn['content']))
+        except Exception:
+            continue
+
+    history_raw.append({'role': 'user', 'content': question, 'timestamp': datetime.now().isoformat()})
+
+    # Initial status message for the stream
+    add_stream_message(task_id, '💬 Considering your follow-up question...', 'status')
+
+    try:
+        markdown_result = task_info.get('result') or ''
+        venue_data = task_info.get('venue_data') or {}
+        event_details = task_info.get('event_details') or {}
+
+        # Decide whether this question needs fresh venue/vendor facts via MCP
+        scope = None
+        # Honor the same MCP toggle convention as Agents
+        env_use_mcp = os.getenv('USE_PERPLEXITY_MCP')
+        use_mcp = env_use_mcp and env_use_mcp.lower() in ("1", "true", "yes", "on")
+        if use_mcp:
+            scope = _detect_mcp_search_scope(question)
+
+        if use_mcp and scope:
+            # Log that we are using Perplexity MCP for this follow-up
+            logger.info("Task %s follow-up using Perplexity MCP with scope '%s'", task_id, scope)
+            try:
+                mcp_tool = PerplexityMCPVenueSearchTool()
+                mcp_input = {
+                    'event_city': event_details.get('event_city') or '',
+                    'event_topic': event_details.get('event_topic') or '',
+                    'venue_type': event_details.get('venue_type') or '',
+                    'budget': event_details.get('budget') or 0,
+                    'tentative_date': event_details.get('tentative_date') or '',
+                    'expected_participants': event_details.get('expected_participants') or 0,
+                    'search_scope': scope,
+                    'max_results': 5,
+                }
+                mcp_result = mcp_tool._run(**mcp_input)
+                answer_markdown = mcp_result or ""
+            except Exception as mcp_exc:  # noqa: BLE001
+                logger.warning(
+                    "Perplexity MCP follow-up failed for task %s: %s. Falling back to plan-only answer.",
+                    task_id,
+                    mcp_exc,
+                )
+                answer_markdown = generate_follow_up_answer(
+                    event_markdown=markdown_result,
+                    venue_data=venue_data,
+                    question=question,
+                    history=history,
+                )
+        else:
+            # Log that we are using only the stored plan/venue context
+            logger.info("Task %s follow-up answering from stored plan context only", task_id)
+            answer_markdown = generate_follow_up_answer(
+                event_markdown=markdown_result,
+                venue_data=venue_data,
+                question=question,
+                history=history,
+            )
+
+        # Convert to HTML blocks and stream via SSE
+        from src.utils.markdown_to_html import markdown_to_html
+
+        html_result = markdown_to_html(answer_markdown)
+
+        import re as _re
+
+        pattern = r'(<h[123]>.*?</h[123]>|<p>.*?</p>|<ul>.*?</ul>)'
+        blocks = _re.findall(pattern, html_result, _re.DOTALL)
+
+        if blocks:
+            for block in blocks:
+                if block.strip():
+                    add_stream_message(task_id, block, 'content')
+        else:
+            add_stream_message(task_id, html_result, 'content')
+
+        add_stream_message(task_id, '✅ Follow-up answer completed.', 'status')
+
+        # Append assistant answer to conversation history
+        history_raw.append(
+            {
+                'role': 'assistant',
+                'content': answer_markdown,
+                'timestamp': datetime.now().isoformat(),
+            }
+        )
+
+        # Return the answer payload as JSON so non-SSE clients (and the frontend)
+        # can render the follow-up response directly.
+        return jsonify({
+            'success': True,
+            'answer_markdown': answer_markdown,
+            'answer_html': html_result,
+        })
+
+    except Exception as e:  # noqa: BLE001
+        logger.error("Follow-up generation failed for task %s: %s", task_id, e, exc_info=True)
+        add_stream_message(task_id, f"❌ Error during follow-up: {e}", 'status')
+        return jsonify({'success': False, 'error': 'Failed to generate follow-up answer'}), 500
+
+
+@app.route('/api/status/<task_id>', methods=['GET'])
+@login_required
+def get_status(task_id: str):
+    """
+    Get the status of an event planning task.
+
+    Args:
+        task_id: Unique task identifier
+
+    Returns:
+        JSON with task status, result (if completed), or error
+    """
+    if not validate_task_id(task_id):
+        return jsonify({
+            'success': False,
+            'error': 'Invalid task ID'
+        }), 400
+
+    if task_id not in tasks:
+        return jsonify({
+            'success': False,
+            'error': 'Task not found'
+        }), 404
+
+    task_info = tasks[task_id]
+    status = task_info['status']
+
+    response = {
+        'success': True,
+        'task_id': task_id,
+        'status': status,
+        'message': task_info.get('message', '')
+    }
+
+    if status == 'completed':
+        response['result'] = task_info.get('result', '')
+        response['venue_data'] = task_info.get('venue_data')
+        response['output_file'] = task_info.get('output_file')
+    elif status == 'failed':
+        response['error'] = task_info.get('error', 'Unknown error')
+
+    return jsonify(response)
+
+@app.route('/api/download/<task_id>', methods=['GET'])
+@login_required
+def download_result(task_id: str):
+    """Download the event plan in specified format (md, docx, or pdf).
+
+    This works for both in-memory tasks (recent runs) and historical events
+    stored in the database. If a requested file does not yet exist on disk,
+    it is generated on demand from the stored markdown plan.
+    """
+    if not validate_task_id(task_id):
+        return jsonify({'error': 'Invalid task ID'}), 400
+
+    # Determine requested format from query parameter, default to 'docx'
+    file_format = request.args.get('format', 'docx').lower()
+    if file_format not in ['docx']:
+        return jsonify({'error': 'Invalid format. Only docx is supported'}), 400
+
+    # Ensure user is authenticated and owns the event when loading from DB
+    user_id = session.get('user_id')
+    if not user_id:
+        return jsonify({'error': 'User not authenticated'}), 401
+
+    markdown_result: str | None = None
+    venue_data: dict[str, Any] | None = None
+    generated_files: dict[str, str] = {}
+
+    # First, try in-memory task (recent run with streaming)
+    if task_id in tasks:
+        task_info = tasks[task_id]
+        if task_info.get('status') != 'completed':
+            return jsonify({'error': 'Task not completed yet'}), 400
+
+        markdown_result = task_info.get('result') or ''
+        venue_data = task_info.get('venue_data') or {}
+        generated_files = task_info.get('generated_files', {}) or {}
+    else:
+        # Fallback: hydrate from database for historical events
+        event = Event.query.filter_by(task_id=task_id, user_id=user_id).first()
+        if not event:
+            return jsonify({'error': 'Task not found'}), 404
+
+        markdown_result = event.result or ''
+        venue_data = event.get_venue_data() or {}
+
+    if not markdown_result:
+        return jsonify({'error': 'No stored event plan found for this task'}), 404
+
+    # If we already have a generated file path and it exists, use it.
+    output_file = generated_files.get(file_format)
+
+    # Otherwise, generate the requested format on demand from markdown
+    if not output_file or not os.path.exists(output_file):
+        base_filename = f"event_plan_{task_id}"
+        try:
+            new_files = generate_documents(
+                content=markdown_result,
+                base_filename=base_filename,
+                formats=[file_format],
+                venue_data=venue_data,
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.error("Failed to generate %s for task %s: %s", file_format, task_id, e, exc_info=True)
+            return jsonify({'error': f'Failed to generate {file_format.upper()} file'}), 500
+
+        output_file = new_files.get(file_format)
+        if not output_file or not os.path.exists(output_file):
+            return jsonify({'error': f'{file_format.upper()} file not found'}), 404
+
+        # If this is an in-memory task, merge the newly generated file path
+        if task_id in tasks:
+            tasks[task_id].setdefault('generated_files', {}).update(new_files)
+
+    directory = os.path.dirname(output_file)
+    filename = os.path.basename(output_file)
+
+    # Set appropriate download name and mimetype (only DOCX is exposed)
+    download_names = {
+        'docx': 'event_plan.docx',
+    }
+
+    mimetypes = {
+        'docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    }
+
+    return send_from_directory(
+        directory,
+        filename,
+        as_attachment=True,
+        download_name=download_names[file_format],
+        mimetype=mimetypes[file_format]
+    )
+
+
+@app.route('/api/stream/<task_id>')
+@login_required
+def stream_updates(task_id: str):
+    """
+    Server-Sent Events endpoint for streaming task updates.
+
+    Args:
+        task_id: Unique task identifier
+
+    Returns:
+        SSE stream of task messages
+    """
+    if not validate_task_id(task_id):
+        return Response(
+            "data: " + json.dumps({'error': 'Invalid task ID'}) + "\n\n",
+            mimetype='text/event-stream'
+        )
+
+    def generate():
+        if task_id not in tasks:
+            yield f"data: {json.dumps({'error': 'Task not found'})}\\n\\n"
+            return
+
+        last_index = 0
+        while True:
+            if task_id in tasks:
+                task_info = tasks[task_id]
+                messages = task_info.get('messages', [])
+
+                # Send new messages
+                new_messages = messages[last_index:]
+                for msg in new_messages:
+                    yield f"data: {json.dumps(msg)}\n\n"
+
+                last_index = len(messages)
+
+                # Check if task is complete
+                status = task_info.get('status')
+                if status == 'completed':
+                    yield f"data: {json.dumps({'type': 'complete', 'task_id': task_id})}\n\n"
+                    break
+                elif status == 'failed':
+                    yield f"data: {json.dumps({'type': 'error', 'content': task_info.get('error', 'Unknown error')})}\n\n"
+                    break
+            else:
+                yield f"data: {json.dumps({'error': 'Task not found'})}\n\n"
+                break
+
+            time.sleep(0.5)
+
+    return Response(stream_with_context(generate()), mimetype='text/event-stream')
+
+
+@app.after_request
+def apply_security_headers(response: Response) -> Response:
+    """Apply standard security headers to all responses.
+
+    HSTS is only enabled when FLASK_ENV is set to 'production' to avoid
+    interfering with local HTTP development.
+    """
+    csp = (
+        "default-src 'self'; "
+        "script-src 'self' 'unsafe-inline'; "
+        "style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data:; "
+        "connect-src 'self'"
+    )
+    response.headers.setdefault('Content-Security-Policy', csp)
+    response.headers.setdefault('X-Frame-Options', 'DENY')
+    response.headers.setdefault('X-Content-Type-Options', 'nosniff')
+    response.headers.setdefault('Referrer-Policy', 'strict-origin-when-cross-origin')
+    # Modern browsers ignore this in favour of CSP; keep explicit for clarity
+    response.headers.setdefault('X-XSS-Protection', '0')
+
+    if FLASK_ENV == 'production':
+        # 180 days HSTS with subdomains; adjust to your deployment needs.
+        response.headers.setdefault(
+            'Strict-Transport-Security',
+            'max-age=15552000; includeSubDomains'
+        )
+
+    return response
+
+
+@app.route('/api/csrf-token', methods=['GET'])
+def csrf_token_endpoint():
+    """Return a CSRF token for this session for use with JSON fetch calls.
+
+    The token is returned in both the JSON body and an ``X-CSRF-Token``
+    response header so that frontend code (including non-form JS fetch
+    calls) can reliably read it. We also mark the response as ``no-store``
+    to avoid any caching issues.
+    """
+    token = _get_csrf_token()
+
+    response = jsonify({
+        'success': True,
+        'csrf_token': token,
+    })
+
+    # Expose the token in a response header for clients that prefer to read
+    # it from headers instead of the JSON body.
+    response.headers['X-CSRF-Token'] = token
+    # Prevent intermediaries/browsers from caching this per-session value.
+    response.headers['Cache-Control'] = 'no-store'
+
+    return response
+
+
+@app.route('/health', methods=['GET'])
+def health_check():
+    """Health check endpoint."""
+    return jsonify({
+        'status': 'healthy',
+        'timestamp': datetime.now().isoformat()
+    })
+
+
+if __name__ == '__main__':
+    # Create Result directory if it doesn't exist
+    os.makedirs('Result', exist_ok=True)
+
+    logger.info("=" * 60)
+    logger.info("EVENT PLANNER WEB APPLICATION - STARTING")
+    logger.info("=" * 60)
+
+    # Run Flask app with safe defaults; override via environment variables
+    debug = os.getenv('FLASK_DEBUG', 'false').lower() == 'true'
+    host = os.getenv('FLASK_HOST', '127.0.0.1')
+    port = int(os.getenv('FLASK_PORT', '5000'))
+
+    app.run(debug=debug, host=host, port=port, threaded=True)
