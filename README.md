@@ -363,3 +363,4 @@ If you encounter issues:
 
 Built with ❤️ using CrewAI and OpenAI
 # event-planner-ai-agent
+# event-planner-ai-agent
