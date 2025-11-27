@@ -10,13 +10,13 @@ os.environ.setdefault("SECRET_KEY", "test-secret")
 os.environ.setdefault("DATABASE_URL", "sqlite:///:memory:")
 
 import json
-from datetime import datetime
+from datetime import datetime, timezone
 
 import pytest
 from flask import current_app
 
 import app as app_module
-from models import db, User, UserIdentity
+from models import db, User, UserIdentity, utcnow
 from src.tools import resilient_venue_search as rvs
 from src.utils.markdown_to_html import _format_inline, markdown_to_html
 from werkzeug.exceptions import BadRequest
@@ -35,6 +35,21 @@ def app_context():
         db.create_all()
         yield app
         db.session.remove()
+
+
+# ---------------------------------------------------------------------------
+# Tests for utcnow helper
+# ---------------------------------------------------------------------------
+
+
+def test_utcnow_returns_timezone_aware_utc_datetime():
+    """utcnow should return a timezone-aware datetime in UTC."""
+    dt = utcnow()
+    assert isinstance(dt, datetime)
+    # Must be timezone-aware
+    assert dt.tzinfo is not None
+    # And specifically UTC
+    assert dt.tzinfo == timezone.utc
 
 
 # ---------------------------------------------------------------------------

@@ -184,7 +184,15 @@
         }
 
         .sso-button span.icon {
-            font-size: 1.1rem;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+        }
+
+        .sso-button img.sso-logo {
+            height: 18px;
+            width: auto;
+            display: block;
         }
 
         .sso-button:hover {
@@ -250,11 +258,15 @@
             <div class="sso-header">Or continue with</div>
             <div class="sso-buttons">
                 <button type="button" class="sso-button" onclick="window.location.href='/login/sso/google'">
-                    <span class="icon">🔑</span>
+                    <span class="icon">
+                        <img src="google-logo.svg" alt="Google logo" class="sso-logo">
+                    </span>
                     <span>Sign in with Google</span>
                 </button>
                 <button type="button" class="sso-button" onclick="window.location.href='/login/sso/microsoft'">
-                    <span class="icon">💼</span>
+                    <span class="icon">
+                        <img src="microsoft-logo.svg" alt="Microsoft logo" class="sso-logo">
+                    </span>
                     <span>Sign in with Microsoft</span>
                 </button>
             </div>
