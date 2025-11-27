@@ -1,10 +1,20 @@
 """
 Database models for CrewAI Event Planner.
 """
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from flask_sqlalchemy import SQLAlchemy
 from werkzeug.security import generate_password_hash, check_password_hash
 import json
+
+
+def utcnow() -> datetime:
+    """Return a timezone-aware UTC datetime.
+
+    Python's ``datetime.utcnow`` is deprecated; this helper centralizes the
+    recommended ``datetime.now(timezone.utc)`` usage.
+    """
+    return datetime.now(timezone.utc)
+
 
 db = SQLAlchemy()
 
@@ -18,7 +28,7 @@ class User(db.Model):
     username = db.Column(db.String(80), unique=True, nullable=False, index=True)
     email = db.Column(db.String(120), unique=True, nullable=False, index=True)
     password_hash = db.Column(db.String(255), nullable=False)
-    created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
+    created_at = db.Column(db.DateTime, default=utcnow, nullable=False)
     is_active = db.Column(db.Boolean, default=True, nullable=False)
     last_login = db.Column(db.DateTime, nullable=True)
 
@@ -45,21 +55,21 @@ class User(db.Model):
     
     def update_last_login(self):
         """Update the last login timestamp."""
-        self.last_login = datetime.utcnow()
+        self.last_login = utcnow()
         db.session.commit()
 
     # Password reset helpers
     def set_reset_token(self, raw_token: str) -> None:
         """Hash and store a password reset token with current timestamp."""
         self.password_reset_token = generate_password_hash(raw_token)
-        self.password_reset_sent_at = datetime.utcnow()
+        self.password_reset_sent_at = utcnow()
         db.session.commit()
 
     def verify_reset_token(self, raw_token: str, max_age_seconds: int = 3600) -> bool:
         """Verify that a reset token matches and is not expired."""
         if not self.password_reset_token or not self.password_reset_sent_at:
             return False
-        age = (datetime.utcnow() - self.password_reset_sent_at).total_seconds()
+        age = (utcnow() - self.password_reset_sent_at).total_seconds()
         if age > max_age_seconds:
             return False
         return check_password_hash(self.password_reset_token, raw_token)
@@ -121,14 +131,14 @@ class Event(db.Model):
     venue_data = db.Column(db.Text)  # JSON blob
     
     # Timestamps
-    created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False, index=True)
+    created_at = db.Column(db.DateTime, default=utcnow, nullable=False, index=True)
     expires_at = db.Column(db.DateTime, nullable=False)
     
     def __init__(self, **kwargs):
         """Initialize event with automatic expiration date."""
         super(Event, self).__init__(**kwargs)
         if not self.expires_at:
-            self.expires_at = datetime.utcnow() + timedelta(days=30)
+            self.expires_at = utcnow() + timedelta(days=30)
     
     def set_venue_data(self, venue_dict):
         """Store venue data as JSON string."""
@@ -206,7 +216,7 @@ class UserIdentity(db.Model):
     provider = db.Column(db.String(64), nullable=False)
     subject = db.Column(db.String(255), nullable=False)
     email = db.Column(db.String(255))
-    created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
+    created_at = db.Column(db.DateTime, default=utcnow, nullable=False)
     last_login = db.Column(db.DateTime, nullable=True)
 
     __table_args__ = (

@@ -43,7 +43,7 @@ if not os.getenv('OPENAI_API_KEY'):
     raise RuntimeError("OPENAI_API_KEY environment variable is required")
 
 # Import database models
-from models import db, User, Event, UserIdentity
+from models import db, User, Event, UserIdentity, utcnow
 
 # Import from src modules
 from src.crews.event_planner.crew import (
@@ -362,7 +362,7 @@ def _link_sso_identity(
     - Else if an existing user has the same email, link the identity there.
     - Else create a new SSO-only user and associated identity.
     """
-    now = datetime.utcnow()
+    now = utcnow()
 
     identity = UserIdentity.query.filter_by(provider=provider, subject=subject).first()
     if identity:
@@ -398,6 +398,9 @@ def _link_sso_identity(
             username=username,
             email=normalized_email or f"{provider}_{subject}@example.invalid",
         )
+        # Assign a random, unusable password so the NOT NULL constraint on
+        # users.password_hash is satisfied while keeping this account SSO-only.
+        user.set_password(secrets.token_urlsafe(32))
         user.sso_only = True
         if normalized_email and email_verified:
             user.primary_email_verified = True
@@ -496,7 +499,7 @@ def save_to_history(task_id: str, event_details: Dict[str, Any], result: str, ve
 def cleanup_old_history() -> None:
     """Remove expired events from database."""
     try:
-        now = datetime.utcnow()
+        now = utcnow()
         expired_events = Event.query.filter(Event.expires_at < now).all()
         
         for event in expired_events:
