@@ -104,8 +104,8 @@ def _format_inline(text: str) -> str:
         label = match.group(1)
         href = match.group(2).strip()
 
-        # Basic scheme allow-list: http, https, mailto
-        if re.match(r'^(?i)(javascript:|data:|vbscript:)', href):
+        # Basic scheme allow-list: http, https, mailto. Block obvious script/data schemes.
+        if re.match(r'^(javascript:|data:|vbscript:)', href, flags=re.IGNORECASE):
             return escape(label, quote=True)
 
         safe_href = escape(href, quote=True)

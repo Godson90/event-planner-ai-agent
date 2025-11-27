@@ -21,9 +21,12 @@ from werkzeug.exceptions import BadRequest
 from werkzeug.security import check_password_hash, generate_password_hash
 from dotenv import load_dotenv
 from email_validator import validate_email, EmailNotValidError
+from authlib.integrations.flask_client import OAuth
 
-# Load environment variables from .env file
+# Load environment variables from .env file BEFORE importing settings
 load_dotenv()
+
+from config.settings import settings
 
 # Verify OpenAI API key is set
 if not os.getenv('OPENAI_API_KEY'):
@@ -40,7 +43,7 @@ if not os.getenv('OPENAI_API_KEY'):
     raise RuntimeError("OPENAI_API_KEY environment variable is required")
 
 # Import database models
-from models import db, User, Event
+from models import db, User, Event, UserIdentity
 
 # Import from src modules
 from src.crews.event_planner.crew import (
@@ -85,12 +88,18 @@ app.config['SQLALCHEMY_ENGINE_OPTIONS'] = {
 db.init_app(app)
 migrate = Migrate(app, db)
 
+# Initialize OAuth client for SSO (providers registered below)
+oauth = OAuth(app)
+ACTIVE_SSO_PROVIDERS: set[str] = set()
+
 # Allow secure cookie behavior to be controlled via environment for dev vs prod.
 # In production you should set SESSION_COOKIE_SECURE=true and
 # SESSION_COOKIE_SAMESITE=Strict so that cookies are only sent over HTTPS
 # and not attached to most cross-site requests.
 session_cookie_secure = os.getenv('SESSION_COOKIE_SECURE', 'false').lower() == 'true'
-session_cookie_samesite = os.getenv('SESSION_COOKIE_SAMESITE', 'Strict')
+# Use Lax by default so OAuth redirects (Google, etc.) preserve the session/state.
+# In production you can override via SESSION_COOKIE_SAMESITE env var if needed.
+session_cookie_samesite = os.getenv('SESSION_COOKIE_SAMESITE', 'Lax')
 
 app.config.update(
     SESSION_COOKIE_SECURE=session_cookie_secure,
@@ -105,7 +114,53 @@ app.permanent_session_lifetime = timedelta(
     seconds=int(os.getenv('SESSION_LIFETIME_SECONDS', 30 * 60))
 )
 
+
+def _register_sso_providers() -> None:
+    """Register configured SSO providers with the Authlib OAuth client.
+
+    Currently supports Google OIDC; additional providers can be added as
+    needed using the same pattern.
+    """
+    if not settings.SSO_ENABLED:
+        return
+
+    # Google OIDC provider
+    if (
+        'google' in settings.SSO_PROVIDERS
+        and settings.SSO_GOOGLE_CLIENT_ID
+        and settings.SSO_GOOGLE_CLIENT_SECRET
+    ):
+        oauth.register(
+            name='google',
+            client_id=settings.SSO_GOOGLE_CLIENT_ID,
+            client_secret=settings.SSO_GOOGLE_CLIENT_SECRET,
+            server_metadata_url=settings.SSO_GOOGLE_DISCOVERY_URL,
+            client_kwargs={'scope': 'openid email profile'},
+        )
+        ACTIVE_SSO_PROVIDERS.add('google')
+
+    # Microsoft Entra ID (Azure AD) OIDC provider
+    if (
+        'microsoft' in settings.SSO_PROVIDERS
+        and settings.SSO_MICROSOFT_CLIENT_ID
+        and settings.SSO_MICROSOFT_CLIENT_SECRET
+    ):
+        oauth.register(
+            name='microsoft',
+            client_id=settings.SSO_MICROSOFT_CLIENT_ID,
+            client_secret=settings.SSO_MICROSOFT_CLIENT_SECRET,
+            server_metadata_url=settings.SSO_MICROSOFT_DISCOVERY_URL,
+            client_kwargs={'scope': 'openid email profile'},
+        )
+        ACTIVE_SSO_PROVIDERS.add('microsoft')
+
+
 logger = LOGGER
+_register_sso_providers()
+# Temporary SSO config debug logging
+logger.info("SSO_ENABLED=%s", settings.SSO_ENABLED)
+logger.info("SSO_PROVIDERS=%s", settings.SSO_PROVIDERS)
+logger.info("ACTIVE_SSO_PROVIDERS=%s", ACTIVE_SSO_PROVIDERS)
 # In-memory storage for task status (use Redis/DB for production)
 tasks: Dict[str, Dict[str, Any]] = {}
 
@@ -252,8 +307,124 @@ def csrf_protect(f):
                         "error": "Invalid CSRF token",
                     }), 403
         return f(*args, **kwargs)
-
     return wrapper
+
+
+
+def _build_external_url(endpoint: str, **values: Any) -> str:
+    """Build an absolute URL honoring APP_EXTERNAL_HOST/SCHEME when set.
+
+    This is used for SSO redirect/callback URLs so they work correctly
+    behind proxies or when the external host differs from Flask's bind.
+    """
+    external_host = os.getenv('APP_EXTERNAL_HOST')
+    external_scheme = os.getenv(
+        'APP_EXTERNAL_SCHEME',
+        'https' if session_cookie_secure else 'http',
+    )
+
+    if external_host:
+        # Build relative path then join with the externally visible host.
+        relative = url_for(endpoint, **values)
+        return f"{external_scheme}://{external_host}{relative}"
+
+    # Fallback to Flask's standard external URL generation
+    return url_for(endpoint, _external=True, **values)
+
+
+def _generate_unique_username(base: str) -> str:
+    """Generate a unique username based on a base string.
+
+    Normalizes the base (lowercase, alphanumeric/underscore) and appends a
+    numeric suffix if needed to avoid collisions.
+    """
+    candidate = base or "user"
+    candidate = re.sub(r'[^a-zA-Z0-9_]+', '_', candidate).strip('_').lower() or "user"
+    suffix = 0
+    while True:
+        username = candidate if suffix == 0 else f"{candidate}{suffix}"
+        if not User.query.filter_by(username=username).first():
+            return username
+        suffix += 1
+
+
+def _link_sso_identity(
+    provider: str,
+    subject: str,
+    email: str | None,
+    email_verified: bool,
+    claims: Dict[str, Any],
+) -> User:
+    """Find or create a User and UserIdentity for an SSO login.
+
+    The algorithm is:
+    - If a UserIdentity exists for (provider, subject), reuse its user.
+    - Else if an existing user has the same email, link the identity there.
+    - Else create a new SSO-only user and associated identity.
+    """
+    now = datetime.utcnow()
+
+    identity = UserIdentity.query.filter_by(provider=provider, subject=subject).first()
+    if identity:
+        user = identity.user
+        identity.last_login = now
+        if email and identity.email != email:
+            identity.email = email
+        if (
+            email
+            and email_verified
+            and not user.primary_email_verified
+            and (user.email or '').lower() == email.lower()
+        ):
+            user.primary_email_verified = True
+        user.last_login = now
+        db.session.commit()
+        return user
+
+    user: User | None = None
+    normalized_email = email.lower() if email else None
+    if normalized_email:
+        user = User.query.filter_by(email=normalized_email).first()
+
+    if user is None:
+        # Derive a base username from preferred_username, email local-part, or provider.
+        preferred = (claims.get('preferred_username') or '').strip()
+        if not preferred and normalized_email:
+            preferred = normalized_email.split('@', 1)[0]
+        if not preferred:
+            preferred = f"{provider}_user"
+        username = _generate_unique_username(preferred)
+        user = User(
+            username=username,
+            email=normalized_email or f"{provider}_{subject}@example.invalid",
+        )
+        user.sso_only = True
+        if normalized_email and email_verified:
+            user.primary_email_verified = True
+        db.session.add(user)
+        db.session.flush()  # ensure user.id is available
+
+    identity = UserIdentity(
+        user_id=user.id,
+        provider=provider,
+        subject=subject,
+        email=normalized_email,
+        created_at=now,
+        last_login=now,
+    )
+    db.session.add(identity)
+
+    if (
+        normalized_email
+        and email_verified
+        and not user.primary_email_verified
+        and (user.email or '').lower() == normalized_email
+    ):
+        user.primary_email_verified = True
+
+    user.last_login = now
+    db.session.commit()
+    return user
 
 
 def save_to_history(task_id: str, event_details: Dict[str, Any], result: str, venue_data: Optional[Dict], user_id: int) -> None:
@@ -271,13 +442,27 @@ def save_to_history(task_id: str, event_details: Dict[str, Any], result: str, ve
             logger.error(f"Cannot save event {task_id}: No user_id provided")
             return
         
-        # Parse tentative_date if present
+        # Parse primary (single) date if present
         tentative_date = None
         if event_details.get('tentative_date'):
             try:
                 tentative_date = datetime.strptime(event_details['tentative_date'], '%Y-%m-%d').date()
             except ValueError:
-                logger.warning(f"Invalid date format for task {task_id}")
+                logger.warning(f"Invalid tentative_date format for task {task_id}")
+        
+        # Parse optional unified date range fields
+        event_date_mode = event_details.get('event_date_mode')
+        start_date = None
+        end_date = None
+        if event_date_mode == 'range':
+            start_raw = event_details.get('event_start_date')
+            end_raw = event_details.get('event_end_date')
+            if start_raw and end_raw:
+                try:
+                    start_date = datetime.strptime(start_raw, '%Y-%m-%d').date()
+                    end_date = datetime.strptime(end_raw, '%Y-%m-%d').date()
+                except ValueError:
+                    logger.warning(f"Invalid event_start_date/event_end_date for task {task_id}")
         
         # Create event record
         event = Event(
@@ -290,7 +475,10 @@ def save_to_history(task_id: str, event_details: Dict[str, Any], result: str, ve
             expected_participants=event_details.get('expected_participants'),
             budget=event_details.get('budget'),
             venue_type=event_details.get('venue_type'),
-            result=result
+            event_date_mode=event_date_mode,
+            event_start_date=start_date,
+            event_end_date=end_date,
+            result=result,
         )
         
         # Set venue data as JSON
@@ -324,7 +512,13 @@ def cleanup_old_history() -> None:
 
 
 def get_history_list() -> List[Dict[str, Any]]:
-    """Get list of events for current user from database."""
+    """Get list of events for current user from database.
+
+    Returns a list of lightweight event dictionaries suitable for the
+    history sidebar. The structure is intentionally aligned with
+    ``Event.to_dict`` so additional fields (like event_date_display) are
+    available to the frontend if needed.
+    """
     try:
         # Get current user from session
         user_id = session.get('user_id')
@@ -335,17 +529,7 @@ def get_history_list() -> List[Dict[str, Any]]:
         # Query events for this user, ordered by created_at descending
         events = Event.query.filter_by(user_id=user_id).order_by(Event.created_at.desc()).all()
         
-        # Convert to dict format expected by frontend
-        return [
-            {
-                'task_id': event.task_id,
-                'event_topic': event.event_topic,
-                'event_city': event.event_city or 'Unknown',
-                'tentative_date': event.tentative_date.isoformat() if event.tentative_date else 'Unknown',
-                'created_at': event.created_at.isoformat() if event.created_at else datetime.now().isoformat()
-            }
-            for event in events
-        ]
+        return [event.to_dict(include_result=False) for event in events]
     except Exception as e:
         logger.error(f"Error getting history list: {e}", exc_info=True)
         return []
@@ -384,6 +568,16 @@ def run_crew_async(task_id: str, event_details: Dict[str, Any], user_id: int) ->
         add_stream_message(task_id, '✅ Venue Location Specialist activated', 'status')
         add_stream_message(task_id, '✅ Event Services Coordinator activated', 'status')
         crew, agents, task_manager = initialize_crew()
+
+        # Log tools configured for each agent to aid manual verification
+        try:
+            for agent in getattr(crew, 'agents', []) or []:
+                tools = getattr(agent, 'tools', []) or []
+                tool_names = [getattr(t, 'name', t.__class__.__name__) for t in tools]
+                role = getattr(agent, 'role', 'unknown')
+                logger.info("Agent '%s' initialized with tools: %s", role, tool_names)
+        except Exception as log_exc:
+            logger.warning("Failed to log agent tools for task %s: %s", task_id, log_exc)
 
         # Run crew workflow
         tasks[task_id]['message'] = 'Finding venue and service providers...'
@@ -468,6 +662,127 @@ def login_page():
     if 'logged_in' in session:
         return redirect(url_for('index'))
     return send_from_directory('static', 'login.html')
+
+
+@app.route('/login/sso/<provider>')
+def login_sso(provider: str):
+    """Start SSO login flow for the given provider.
+
+    When SSO is disabled or the provider is not configured, this falls
+    back to the standard login page.
+    """
+    if not settings.SSO_ENABLED:
+        logger.info("login_sso: SSO disabled; redirecting to login_page")
+        return redirect(url_for('login_page'))
+
+    provider = (provider or '').lower()
+    if provider not in ACTIVE_SSO_PROVIDERS:
+        logger.info(
+            "login_sso: provider %s not active; ACTIVE_SSO_PROVIDERS=%s",
+            provider,
+            ACTIVE_SSO_PROVIDERS,
+        )
+        return redirect(url_for('login_page'))
+
+    client = oauth.create_client(provider)
+    if client is None:
+        logger.info("login_sso: oauth.create_client(%s) returned None", provider)
+        return redirect(url_for('login_page'))
+
+    # Persist an optional post-login redirect target; only allow
+    # same-origin relative paths to avoid open redirect issues.
+    next_url = request.args.get('next') or ''
+    if next_url.startswith('/') and not next_url.startswith('//'):
+        session['sso_next'] = next_url
+
+    redirect_uri = _build_external_url('sso_callback', provider=provider)
+    logger.info("login_sso: using redirect_uri=%s for provider=%s", redirect_uri, provider)
+    return client.authorize_redirect(redirect_uri)
+
+
+@app.route('/auth/callback/<provider>')
+def sso_callback(provider: str):
+    """Handle SSO callback, link identity, and create a session."""
+    if not settings.SSO_ENABLED:
+        logger.info("sso_callback: SSO disabled; redirecting to login_page")
+        return redirect(url_for('login_page'))
+
+    provider = (provider or '').lower()
+    if provider not in ACTIVE_SSO_PROVIDERS:
+        logger.info(
+            "sso_callback: provider %s not active; ACTIVE_SSO_PROVIDERS=%s",
+            provider,
+            ACTIVE_SSO_PROVIDERS,
+        )
+        return redirect(url_for('login_page'))
+
+    client = oauth.create_client(provider)
+    if client is None:
+        logger.info("sso_callback: oauth.create_client(%s) returned None", provider)
+        return redirect(url_for('login_page'))
+
+    try:
+        token = client.authorize_access_token()
+        logger.info("sso_callback: authorize_access_token success for %s", provider)
+    except Exception as exc:  # noqa: BLE001
+        logger.error("SSO authorize_access_token failed for %s: %s", provider, exc, exc_info=True)
+        return redirect(url_for('login_page'))
+
+    claims: Dict[str, Any] = {}
+    userinfo: Dict[str, Any] | None = None
+
+    if isinstance(token, dict):
+        # Some providers include userinfo directly in the token
+        userinfo = token.get('userinfo')
+
+    if not userinfo:
+        try:
+            # For OIDC providers with a userinfo endpoint
+            userinfo = client.userinfo()  # type: ignore[assignment]
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("SSO userinfo fetch failed for %s: %s", provider, exc, exc_info=True)
+
+    if isinstance(userinfo, dict):
+        claims = userinfo
+    elif isinstance(token, dict):
+        # Fall back to ID token claims if available
+        id_token = token.get('id_token')
+        if isinstance(id_token, dict):
+            claims = id_token
+
+    subject = str(claims.get('sub') or '').strip()
+    email = (claims.get('email') or '').strip() or None
+    email_verified_raw = claims.get('email_verified')
+    email_verified = bool(email_verified_raw)
+
+    if not subject:
+        logger.error("SSO callback missing subject for provider %s", provider)
+        return redirect(url_for('login_page'))
+
+    try:
+        user = _link_sso_identity(
+            provider=provider,
+            subject=subject,
+            email=email,
+            email_verified=email_verified,
+            claims=claims,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.error("Failed to link SSO identity for provider %s: %s", provider, exc, exc_info=True)
+        return redirect(url_for('login_page'))
+
+    # Establish application session
+    session['logged_in'] = True
+    session['user_id'] = user.id
+    session['username'] = user.username
+
+    # Compute redirect target
+    next_url = session.pop('sso_next', None)
+    if not next_url or not isinstance(next_url, str) or not next_url.startswith('/') or next_url.startswith('//'):
+        next_url = url_for('index')
+
+    logger.info("User %s (ID: %s) logged in via SSO provider %s", user.username, user.id, provider)
+    return redirect(next_url)
 
 
 @app.route('/signup')
@@ -1022,38 +1337,40 @@ def get_event(task_id: str):
 @login_required
 @csrf_protect
 def plan_event():
-    """
-    API endpoint to initiate event planning.
+    """API endpoint to initiate event planning.
 
-    Request JSON:
+    Request JSON (backward compatible):
         {
             "event_topic": str,
             "event_description": str,
             "event_city": str,
-            "tentative_date": str (YYYY-MM-DD),
+            "tentative_date": str (YYYY-MM-DD)               # single date mode
             "expected_participants": int,
             "budget": int,
-            "venue_type": str
+            "venue_type": str,
+            # Optional unified date model fields:
+            # "event_date_mode": "single" | "range",
+            # "event_start_date": str (YYYY-MM-DD),
+            # "event_end_date": str (YYYY-MM-DD)
         }
 
-    Returns:
-        JSON with task_id for status polling
+    If ``event_date_mode`` and a valid start/end range are provided, the
+    API will synthesize a ``tentative_date`` (using the start date) for
+    compatibility with existing crew and task configs, and attach an
+    ``event_date_display`` string used later in prompts.
     """
     try:
         # Get event details from request
-        event_details = request.get_json()
+        event_details = request.get_json() or {}
 
         if not event_details:
             raise BadRequest("No event details provided")
 
-        # Validate required fields
-        validate_event_details(event_details)
+        # Normalize and validate date fields (single date or range)
+        _normalize_and_validate_event_dates(event_details)
 
-        # Validate date format
-        try:
-            datetime.strptime(event_details['tentative_date'], '%Y-%m-%d')
-        except ValueError:
-            raise BadRequest("Invalid date format. Use YYYY-MM-DD")
+        # Validate required non-date fields
+        validate_event_details(event_details)
 
         # Get user_id from session before starting background thread
         user_id = session.get('user_id')
@@ -1109,6 +1426,64 @@ def plan_event():
             'success': False,
             'error': 'An unexpected error occurred'
         }), 500
+
+
+def _normalize_and_validate_event_dates(event_details: Dict[str, Any]) -> None:
+    """Normalize and validate event date fields for single or range modes.
+
+    This function mutates ``event_details`` in-place to ensure that:
+    - ``tentative_date`` is always present and valid for downstream
+      consumers (crew tasks, storage), even when the caller provided a
+      date range.
+    - Optional unified fields (event_date_mode, event_start_date,
+      event_end_date, event_date_display) are set consistently.
+
+    Raises ``BadRequest`` on invalid or inconsistent date input.
+    """
+    mode = (event_details.get('event_date_mode') or 'single').strip().lower()
+    if mode not in ('single', 'range'):
+        mode = 'single'
+
+    event_details['event_date_mode'] = mode
+
+    if mode == 'range':
+        start_raw = (event_details.get('event_start_date') or '').strip()
+        end_raw = (event_details.get('event_end_date') or '').strip()
+        if not start_raw or not end_raw:
+            raise BadRequest("event_start_date and event_end_date are required when event_date_mode is 'range'")
+
+        try:
+            start_date = datetime.strptime(start_raw, '%Y-%m-%d').date()
+            end_date = datetime.strptime(end_raw, '%Y-%m-%d').date()
+        except ValueError:
+            raise BadRequest("Invalid date format for event_start_date or event_end_date. Use YYYY-MM-DD")
+
+        if start_date > end_date:
+            raise BadRequest("event_start_date must be on or before event_end_date")
+
+        # For compatibility with existing configs, synthesize tentative_date
+        # from the start of the window when not explicitly provided.
+        if not event_details.get('tentative_date'):
+            event_details['tentative_date'] = start_date.isoformat()
+
+        event_details['event_start_date'] = start_date.isoformat()
+        event_details['event_end_date'] = end_date.isoformat()
+        event_details['event_date_display'] = f"between {start_date.isoformat()} and {end_date.isoformat()}"
+
+    else:  # single-date mode
+        tentative_raw = (event_details.get('tentative_date') or '').strip()
+        if not tentative_raw:
+            raise BadRequest("tentative_date is required when event_date_mode is 'single'")
+
+        try:
+            date_obj = datetime.strptime(tentative_raw, '%Y-%m-%d').date()
+        except ValueError:
+            raise BadRequest("Invalid date format for tentative_date. Use YYYY-MM-DD")
+
+        event_details['tentative_date'] = date_obj.isoformat()
+        event_details['event_start_date'] = None
+        event_details['event_end_date'] = None
+        event_details['event_date_display'] = date_obj.isoformat()
 
 
 def _detect_mcp_search_scope(question: str) -> str | None:
@@ -1239,13 +1614,21 @@ def follow_up(task_id: str):
             'result': event_for_hydration.result or '',
             'venue_data': event_for_hydration.get_venue_data() or {},
             'messages': [],
-            'event_details': {
+'event_details': {
                 'event_topic': event_for_hydration.event_topic,
                 'event_description': event_for_hydration.event_description or '',
                 'event_city': event_for_hydration.event_city or '',
                 'tentative_date': event_for_hydration.tentative_date.isoformat()
                 if event_for_hydration.tentative_date
                 else '',
+                'event_date_mode': event_for_hydration.event_date_mode,
+                'event_start_date': event_for_hydration.event_start_date.isoformat()
+                if event_for_hydration.event_start_date
+                else None,
+                'event_end_date': event_for_hydration.event_end_date.isoformat()
+                if event_for_hydration.event_end_date
+                else None,
+                'event_date_display': event_for_hydration.event_date_display(),
                 'expected_participants': event_for_hydration.expected_participants or 0,
                 'budget': event_for_hydration.budget or 0,
                 'venue_type': event_for_hydration.venue_type or '',
@@ -1314,6 +1697,7 @@ def follow_up(task_id: str):
                     venue_data=venue_data,
                     question=question,
                     history=history,
+                    event_details=event_details,
                 )
         else:
             # Log that we are using only the stored plan/venue context
@@ -1323,6 +1707,7 @@ def follow_up(task_id: str):
                 venue_data=venue_data,
                 question=question,
                 history=history,
+                event_details=event_details,
             )
 
         # Convert to HTML blocks and stream via SSE

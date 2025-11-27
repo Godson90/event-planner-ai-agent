@@ -70,6 +70,29 @@ class Settings:
     # Authentication
     ADMIN_PASSWORD: str = os.getenv('ADMIN_PASSWORD', 'admin123')
 
+    # SSO / Identity Provider configuration
+    SSO_ENABLED: bool = os.getenv('SSO_ENABLED', 'false').lower() in ("1", "true", "yes", "on")
+    SSO_PROVIDERS: list[str] = [
+        p.strip() for p in (os.getenv('SSO_PROVIDERS', '') or '').split(',') if p.strip()
+    ]
+    # Example: Google OIDC provider settings (optional; only used when configured)
+    SSO_GOOGLE_CLIENT_ID: str = os.getenv('SSO_GOOGLE_CLIENT_ID', '')
+    SSO_GOOGLE_CLIENT_SECRET: str = os.getenv('SSO_GOOGLE_CLIENT_SECRET', '')
+    SSO_GOOGLE_DISCOVERY_URL: str = os.getenv(
+        'SSO_GOOGLE_DISCOVERY_URL',
+        'https://accounts.google.com/.well-known/openid-configuration',
+    )
+
+    # Microsoft Entra ID (Azure AD) OIDC provider settings (optional)
+    SSO_MICROSOFT_CLIENT_ID: str = os.getenv('SSO_MICROSOFT_CLIENT_ID', '')
+    SSO_MICROSOFT_CLIENT_SECRET: str = os.getenv('SSO_MICROSOFT_CLIENT_SECRET', '')
+    # Tenant ID may be a GUID or 'common' / 'organizations' / 'consumers'
+    SSO_MICROSOFT_TENANT_ID: str = os.getenv('SSO_MICROSOFT_TENANT_ID', 'common')
+    SSO_MICROSOFT_DISCOVERY_URL: str = os.getenv(
+        'SSO_MICROSOFT_DISCOVERY_URL',
+        f"https://login.microsoftonline.com/{os.getenv('SSO_MICROSOFT_TENANT_ID', 'common')}/v2.0/.well-known/openid-configuration",
+    )
+
     # Paths
     PROJECT_ROOT: Path = get_project_root()
     DATA_DIR: Path = PROJECT_ROOT / 'data'

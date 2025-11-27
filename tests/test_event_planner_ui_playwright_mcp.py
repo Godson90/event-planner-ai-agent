@@ -129,9 +129,11 @@ def test_event_planner_end_to_end(playwright_browser: PlaywrightMCPBrowserTool) 
     send_chat_message(playwright_browser, "San Francisco, CA")
 
     # TENTATIVE_DATE (must match isValidDate YYYY-MM-DD)
+    # The frontend prompt allows either a single date or a date range, so we
+    # assert on a stable substring of that message rather than the full text.
     assert wait_for_text(
         playwright_browser,
-        "Please provide a date",
+        "either a single date (YYYY-MM-DD)",
         timeout_s=20,
     ), "Tentative date prompt not shown"
     send_chat_message(playwright_browser, "2026-05-20")

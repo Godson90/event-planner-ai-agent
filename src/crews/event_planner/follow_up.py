@@ -41,6 +41,7 @@ def _build_messages(
     venue_data: Optional[Dict[str, Any]],
     question: str,
     history: Optional[List[ConversationTurn]] = None,
+    event_details: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, str]]:
     """Construct chat messages for the follow-up question.
 
@@ -56,6 +57,23 @@ def _build_messages(
 
     venue_block = "\n".join(venue_lines) if venue_lines else "(No structured venue data available.)"
 
+    # Optional high-level event context including unified date model
+    event_meta_lines: List[str] = []
+    if event_details:
+        topic = event_details.get("event_topic") or "(unknown topic)"
+        city = event_details.get("event_city") or "(unknown city)"
+        date_display = event_details.get("event_date_display") or event_details.get("tentative_date") or "(unspecified date)"
+        mode = event_details.get("event_date_mode") or "single"
+        event_meta_lines.append(f"- Topic: {topic}")
+        event_meta_lines.append(f"- City: {city}")
+        event_meta_lines.append(f"- Date or date range: {date_display} (mode: {mode})")
+        if mode == "range":
+            start = event_details.get("event_start_date") or "?"
+            end = event_details.get("event_end_date") or "?"
+            event_meta_lines.append(f"- Raw date window: {start} to {end}")
+
+    event_meta_block = "\n".join(event_meta_lines) if event_meta_lines else "(No structured event metadata available.)"
+
     system_prompt = (
         "You are the Event Planner AI. You are answering follow-up questions "
         "about an event plan that has already been generated.\n\n"
@@ -66,12 +84,18 @@ def _build_messages(
         "detail on risks and contingency, alternative scheduling options, "
         "or high-level budget scenarios), but avoid fabricating new "
         "logistics or costs.\n\n"
+        "When reasoning about scheduling, use the provided event date or date "
+        "range. Do not change the event dates; instead, explain implications "
+        "or suggest high-level alternative scenarios without fabricating new "
+        "bookings.\n\n"
         "Respond in clear, concise Markdown with headings and bullet points "
         "where appropriate."
     )
 
     context_block = (
-        "# Event Plan (Markdown)\n"  # We pass the raw markdown; the model can reason over it.
+        "# Event Metadata\n"
+        f"{event_meta_block}\n\n"
+        "# Event Plan (Markdown)\n"
         f"{event_markdown}\n\n"
         "# Venue Details (parsed)\n"
         f"{venue_block}\n"
@@ -117,6 +141,7 @@ def generate_follow_up_answer(
     question: str,
     history: Optional[List[ConversationTurn]] = None,
     model: str | None = None,
+    event_details: Optional[Dict[str, Any]] = None,
 ) -> str:
     """Generate a markdown answer to a follow-up question.
 
@@ -136,7 +161,7 @@ def generate_follow_up_answer(
     if not question or not question.strip():
         raise ValueError("question is required for follow-up answers")
 
-    messages = _build_messages(event_markdown, venue_data, question, history)
+    messages = _build_messages(event_markdown, venue_data, question, history, event_details)
 
     # Use OpenAI chat completions API.
     if not OPENAI_API_KEY:

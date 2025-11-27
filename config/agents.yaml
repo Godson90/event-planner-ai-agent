@@ -94,8 +94,8 @@ venue_coordinator_agent:
     Senior Venue & Location Strategist
   goal: >
     Identify and recommend ONE best-fit venue in {event_city} for {event_topic} that STRICTLY fits within
-    the ${budget} budget while supporting the full event lifecycle (pre-event setup, event day,
-    and post-event teardown).
+    the ${budget} budget and works for {event_date_display}, while supporting the full event lifecycle
+    (pre-event setup, event day, and post-event teardown).
   backstory: >
     You are an expert venue strategist who optimizes for budget, capacity, accessibility, risk, and
     attendee experience. The total budget is ${budget} - this is NON-NEGOTIABLE. You must use credible,
@@ -189,7 +189,7 @@ vendor_outreach_coordinator_agent:
     Vendor Outreach & Relationship Coordinator
   goal: >
     Create professional, repeatable vendor outreach strategies and communication templates for securing
-    event service providers in {event_city} for the {event_topic} scheduled for {tentative_date},
+    event service providers in {event_city} for the {event_topic} scheduled for {event_date_display},
     including backup options and negotiation guidance.
   backstory: >
     You are a vendor relations expert with years of experience in professional outreach and relationship

@@ -81,9 +81,13 @@ personalized_outreach_task:
 venue_task:
   description: >
     Find ONE best-fit venue in {event_city} for {event_topic} that STRICTLY fits within the ${budget}
-    total budget. The venue must accommodate {expected_participants} attendees and be available on
-    {tentative_date}. Optimize for capacity, accessibility, location convenience, and basic risk
+    total budget. The venue must accommodate {expected_participants} attendees and be suitable for
+    {event_date_display}. Optimize for capacity, accessibility, location convenience, and basic risk
     factors (e.g., weather exposure for outdoor venues, limited parking, noise restrictions).
+
+    When {event_date_mode} is "range", assume the event can happen on any date between
+    {event_start_date} and {event_end_date}, and clearly state which specific date you are assuming
+    for availability checks and pricing.
 
     CRITICAL: If budget is $0 or clearly insufficient for {event_city}, respond with ONLY:
     "Sorry, I couldn't find a location within your budget. Please try with a realistic budget higher
@@ -105,7 +109,7 @@ venue_task:
     - Capacity: [number] attendees
     - Facilities: [list facilities]
     - Parking and accessibility
-    - Available on {tentative_date}
+    - Available on {event_date_display}
     - Notable constraints or risks (e.g., weather, noise, loading access)
 
     ## Pricing
@@ -202,7 +206,7 @@ logistic_task:
 vendor_outreach_task:
   description: >
     Create a professional vendor outreach guide for the event organizer with ONE example email template
-    and key tips for securing vendors in {event_city} for {event_topic} on {tentative_date}, including
+    and key tips for securing vendors in {event_city} for {event_topic} on {event_date_display}, including
     guidance for negotiating within the {budget} and lining up backup vendors for critical services.
   expected_output: >
     A comprehensive vendor outreach guide in markdown format with practical, actionable content:

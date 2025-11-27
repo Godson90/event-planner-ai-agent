@@ -25,9 +25,15 @@ class User(db.Model):
     # Password reset support
     password_reset_token = db.Column(db.String(255), nullable=True, index=True)
     password_reset_sent_at = db.Column(db.DateTime, nullable=True)
+
+    # SSO-related flags
+    primary_email_verified = db.Column(db.Boolean, nullable=False, default=False)
+    sso_only = db.Column(db.Boolean, nullable=False, default=False)
     
     # Relationship to events
     events = db.relationship('Event', backref='user', lazy='dynamic', cascade='all, delete-orphan')
+    # Relationship to external identities
+    identities = db.relationship('UserIdentity', backref='user', lazy='dynamic', cascade='all, delete-orphan')
     
     def set_password(self, password):
         """Hash and set the user's password."""
@@ -81,7 +87,13 @@ class User(db.Model):
 
 
 class Event(db.Model):
-    """Event model for storing event planning history."""
+    """Event model for storing event planning history.
+
+    The unified event date model supports either a single concrete date or a
+    flexible date range. For backward compatibility, ``tentative_date``
+    continues to store the primary event date, while the new fields capture
+    richer semantics when available.
+    """
     
     __tablename__ = 'events'
     
@@ -93,10 +105,16 @@ class Event(db.Model):
     event_topic = db.Column(db.String(200), nullable=False)
     event_description = db.Column(db.Text)
     event_city = db.Column(db.String(100))
+    # Primary event date used historically and for single-date events
     tentative_date = db.Column(db.Date)
     expected_participants = db.Column(db.Integer)
     budget = db.Column(db.Integer)
     venue_type = db.Column(db.String(100))
+    # Unified date model (optional)
+    # "single" or "range"; None means legacy single-date semantics.
+    event_date_mode = db.Column(db.String(16))
+    event_start_date = db.Column(db.Date)
+    event_end_date = db.Column(db.Date)
     
     # Results
     result = db.Column(db.Text)  # Markdown content
@@ -127,8 +145,23 @@ class Event(db.Model):
             except json.JSONDecodeError:
                 return None
         return None
+
+    def event_date_display(self) -> str | None:
+        """Return a human-readable summary of the event date or range.
+
+        This mirrors the semantics used in prompts, e.g.:
+        - "2025-09-20" for single-date events
+        - "between 2025-09-20 and 2025-09-22" for ranges
+        """
+        # Prefer explicit unified fields when present.
+        if self.event_date_mode == 'range' and self.event_start_date and self.event_end_date:
+            return f"between {self.event_start_date.isoformat()} and {self.event_end_date.isoformat()}"
+        # Fallback to tentative_date / single-date semantics.
+        if self.tentative_date:
+            return self.tentative_date.isoformat()
+        return None
     
-    def to_dict(self, include_result=False):
+    def to_dict(self, include_result: bool = False) -> dict:
         """Convert event to dictionary for JSON serialization."""
         data = {
             'id': self.id,
@@ -137,6 +170,10 @@ class Event(db.Model):
             'event_description': self.event_description,
             'event_city': self.event_city,
             'tentative_date': self.tentative_date.isoformat() if self.tentative_date else None,
+            'event_date_mode': self.event_date_mode,
+            'event_start_date': self.event_start_date.isoformat() if self.event_start_date else None,
+            'event_end_date': self.event_end_date.isoformat() if self.event_end_date else None,
+            'event_date_display': self.event_date_display(),
             'expected_participants': self.expected_participants,
             'budget': self.budget,
             'venue_type': self.venue_type,
@@ -152,3 +189,29 @@ class Event(db.Model):
     
     def __repr__(self):
         return f'<Event {self.task_id}: {self.event_topic}>'
+
+
+class UserIdentity(db.Model):
+    """Link external IdP identities (SSO) to local users.
+
+    Each row represents a single external identity, identified by the
+    combination of `provider` (e.g. "google", "azuread") and `subject`
+    (the IdP's unique user identifier, typically the OIDC `sub` claim).
+    """
+
+    __tablename__ = 'user_identities'
+
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey('users.id'), nullable=False, index=True)
+    provider = db.Column(db.String(64), nullable=False)
+    subject = db.Column(db.String(255), nullable=False)
+    email = db.Column(db.String(255))
+    created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
+    last_login = db.Column(db.DateTime, nullable=True)
+
+    __table_args__ = (
+        db.UniqueConstraint('provider', 'subject', name='uq_user_identities_provider_subject'),
+    )
+
+    def __repr__(self) -> str:  # pragma: no cover - simple repr
+        return f'<UserIdentity {self.provider}:{self.subject} -> user_id={self.user_id}>'

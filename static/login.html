@@ -147,6 +147,63 @@
             text-align: center;
             margin-bottom: 10px;
         }
+
+        .sso-section {
+            margin: 24px 0 8px;
+            padding-top: 16px;
+            border-top: 1px solid #e5e7eb;
+        }
+
+        .sso-header {
+            text-align: center;
+            margin-bottom: 12px;
+            color: #4b5563;
+            font-size: 0.95rem;
+        }
+
+        .sso-buttons {
+            display: flex;
+            flex-direction: column;
+            gap: 10px;
+        }
+
+        .sso-button {
+            width: 100%;
+            padding: 10px 14px;
+            border-radius: 999px;
+            border: 1px solid #e5e7eb;
+            background: #ffffff;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: 8px;
+            cursor: pointer;
+            font-size: 0.95rem;
+            color: #111827;
+            transition: background 0.2s ease, box-shadow 0.2s ease, transform 0.1s ease;
+        }
+
+        .sso-button span.icon {
+            font-size: 1.1rem;
+        }
+
+        .sso-button:hover {
+            background: #f9fafb;
+            box-shadow: 0 4px 10px rgba(0, 0, 0, 0.04);
+            transform: translateY(-1px);
+        }
+
+        .sso-button:active {
+            transform: translateY(0);
+            box-shadow: none;
+        }
+
+        .sso-caption {
+            margin-top: 10px;
+            text-align: center;
+            font-size: 0.85rem;
+            color: #9ca3af;
+        }
     </style>
 </head>
 <body>
@@ -188,6 +245,21 @@
                 Sign In
             </button>
         </form>
+
+        <div class="sso-section">
+            <div class="sso-header">Or continue with</div>
+            <div class="sso-buttons">
+                <button type="button" class="sso-button" onclick="window.location.href='/login/sso/google'">
+                    <span class="icon">🔑</span>
+                    <span>Sign in with Google</span>
+                </button>
+                <button type="button" class="sso-button" onclick="window.location.href='/login/sso/microsoft'">
+                    <span class="icon">💼</span>
+                    <span>Sign in with Microsoft</span>
+                </button>
+            </div>
+            <div class="sso-caption">Single sign-on is managed by your organization.</div>
+        </div>
 
         <div class="footer-text">
             <div style="margin-bottom: 8px;">

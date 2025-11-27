@@ -97,6 +97,11 @@ class PerplexityMCPVenueSearchTool(BaseTool):
     )
     args_schema: Type[BaseModel] = PerplexityVenueSearchInput
 
+    # Underlying MCP tool wrapper. Defined at the class level so that even
+    # pydantic/internal copies of this tool instance always have the
+    # attribute present (it may be None when misconfigured).
+    _mcp_tool: MCPToolWrapper | None = None
+
     def __init__(self, **kwargs: Any) -> None:
         """Initialize Perplexity MCP tool wrapper.
 
@@ -142,6 +147,16 @@ class PerplexityMCPVenueSearchTool(BaseTool):
 
         # Forward to MCP tool. By convention we send the query as a single
         # 'query' argument. Adjust your MCP server to expect this shape.
+        if self._mcp_tool is None:
+            # MCP is not configured correctly; return a clear, non-crashing
+            # message so the calling agent can surface this gracefully.
+            return (
+                "Perplexity MCP venue search tool is not configured. "
+                "Ensure PERPLEXITY_MCP_SERVER_URL (and optionally "
+                "PERPLEXITY_MCP_TOOL_NAME) are set, or disable "
+                "USE_PERPLEXITY_MCP."
+            )
+
         try:
             # Access the underlying MCP wrapper's private _run to avoid its
             # own pydantic args_schema, since we're just passing a dict.
