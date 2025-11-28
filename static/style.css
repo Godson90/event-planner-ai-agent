@@ -57,10 +57,22 @@ body {
     flex-shrink: 0;
 }
 
-.sidebar-header h1 {
+.sidebar-brand {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 2px;
+}
+
+.sidebar-logo {
+    height: 18px;
+    width: auto;
+    display: block;
+}
+
+.sidebar-brand span {
     font-size: 1rem;
     font-weight: 600;
-    margin-bottom: 2px;
 }
 
 .sidebar-header p {
