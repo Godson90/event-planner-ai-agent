@@ -201,6 +201,35 @@ class Event(db.Model):
         return f'<Event {self.task_id}: {self.event_topic}>'
 
 
+
+class BlogPost(db.Model):
+    __tablename__ = "blog_posts"
+    """Blog post model for public Event Planner AI articles."""
+
+    __tablename__ = 'blog_posts'
+
+    id = db.Column(db.Integer, primary_key=True)
+    slug = db.Column(db.String(255), unique=True, nullable=False, index=True)
+    title = db.Column(db.String(255), nullable=False)
+    summary = db.Column(db.String(512))
+    content_markdown = db.Column(db.Text, nullable=False)
+    published_at = db.Column(db.DateTime, default=utcnow, nullable=False, index=True)
+    is_published = db.Column(db.Boolean, default=True, nullable=False, index=True)
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "slug": self.slug,
+            "title": self.title,
+            "summary": self.summary,
+            "published_at": self.published_at.isoformat() if self.published_at else None,
+            "is_published": self.is_published,
+        }
+
+    def __repr__(self) -> str:  # pragma: no cover - simple repr
+        return f"<BlogPost {self.slug}>"
+
+
 class UserIdentity(db.Model):
     """Link external IdP identities (SSO) to local users.
 

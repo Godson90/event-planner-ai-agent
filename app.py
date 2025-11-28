@@ -15,7 +15,7 @@ import secrets
 import hmac
 from urllib.parse import urlparse
 
-from flask import Flask, render_template, request, jsonify, send_from_directory, session, redirect, url_for, Response, stream_with_context
+from flask import Flask, render_template, request, jsonify, send_from_directory, session, redirect, url_for, Response, stream_with_context, abort
 from flask_migrate import Migrate
 from werkzeug.exceptions import BadRequest
 from werkzeug.security import check_password_hash, generate_password_hash
@@ -43,7 +43,7 @@ if not os.getenv('OPENAI_API_KEY'):
     raise RuntimeError("OPENAI_API_KEY environment variable is required")
 
 # Import database models
-from models import db, User, Event, UserIdentity, utcnow
+from models import db, User, Event, UserIdentity, BlogPost, utcnow
 
 # Import from src modules
 from src.crews.event_planner.crew import (
@@ -653,10 +653,11 @@ def run_crew_async(task_id: str, event_details: Dict[str, Any], user_id: int) ->
 
 @app.route('/')
 def index():
-    """Redirect to login if not authenticated, otherwise serve main page."""
-    if 'logged_in' not in session:
-        return redirect(url_for('login_page'))
-    return send_from_directory('static', 'index.html')
+    """Serve marketing landing page for unauthenticated users, app for logged-in users."""
+    if 'logged_in' in session:
+        return send_from_directory('static', 'index.html')
+    # Public pre-login landing page that links into existing /login and /signup
+    return send_from_directory('static', 'landing.html')
 
 
 @app.route('/login')
@@ -794,6 +795,32 @@ def signup_page():
     if 'logged_in' in session:
         return redirect(url_for('index'))
     return send_from_directory('static', 'signup.html')
+
+
+@app.route('/blog')
+def blog_index():
+    """Public blog index listing published posts."""
+    posts = (
+        BlogPost.query
+        .filter_by(is_published=True)
+        .order_by(BlogPost.published_at.desc())
+        .limit(20)
+        .all()
+    )
+    return render_template('blog_index.html', posts=posts, utcnow=utcnow)
+
+
+@app.route('/blog/<slug>')
+def blog_post(slug: str):
+    """Public blog detail page for a single post."""
+    post = BlogPost.query.filter_by(slug=slug, is_published=True).first()
+    if not post:
+        abort(404)
+
+    from src.utils.markdown_to_html import markdown_to_html
+
+    content_html = markdown_to_html(post.content_markdown or "")
+    return render_template('blog_post.html', post=post, content_html=content_html, utcnow=utcnow)
 
 
 @app.route('/forgot-password', methods=['GET', 'POST'])

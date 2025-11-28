@@ -13,12 +13,51 @@
 
         body {
             font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            background: radial-gradient(circle at top, #312e81 0, #1e293b 45%, #020617 100%);
             min-height: 100vh;
             display: flex;
             align-items: center;
             justify-content: center;
             padding: 20px;
+            overflow: hidden;
+        }
+
+        .page-shell {
+            position: relative;
+            width: 100%;
+            max-width: 480px;
+            min-height: 100%;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            isolation: isolate;
+        }
+
+        .floating-icons {
+            position: absolute;
+            inset: -40px;
+            pointer-events: none;
+            z-index: -1;
+            opacity: 0.22;
+        }
+
+        .floating-icon {
+            position: absolute;
+            font-size: 26px;
+            filter: drop-shadow(0 12px 30px rgba(15, 23, 42, 0.8));
+            animation: floatUpSignup 20s linear infinite;
+        }
+
+        .floating-icon:nth-child(1) { left: 6%; bottom: -10%; animation-duration: 22s; }
+        .floating-icon:nth-child(2) { left: 30%; bottom: -16%; animation-duration: 27s; animation-delay: -5s; }
+        .floating-icon:nth-child(3) { left: 60%; bottom: -18%; animation-duration: 21s; animation-delay: -9s; }
+        .floating-icon:nth-child(4) { left: 84%; bottom: -12%; animation-duration: 24s; animation-delay: -3s; }
+
+        @keyframes floatUpSignup {
+            0% { transform: translate3d(0, 0, 0) rotate(0deg); opacity: 0; }
+            10% { opacity: 1; }
+            50% { transform: translate3d(8px, -50vh, 0) rotate(10deg); }
+            100% { transform: translate3d(-10px, -110vh, 0) rotate(-16deg); opacity: 0; }
         }
 
         .signup-container {
@@ -176,7 +215,14 @@
     </style>
 </head>
 <body>
-    <div class="signup-container">
+    <div class="page-shell">
+        <div class="floating-icons" aria-hidden="true">
+            <div class="floating-icon">🎉</div>
+            <div class="floating-icon">🎈</div>
+            <div class="floating-icon">🎤</div>
+            <div class="floating-icon">🥂</div>
+        </div>
+        <div class="signup-container">
         <div class="signup-header">
             <div class="logo">🎉</div>
             <h1>Event Planner AI</h1>
