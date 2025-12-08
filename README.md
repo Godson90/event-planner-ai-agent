@@ -263,6 +263,38 @@ variables in your `.env`:
 In development, you can point these settings at a local test SMTP server such as
 MailHog or smtp4dev to inspect outbound emails without sending real mail.
 
+### Single Sign-On (SSO) configuration and admin UI
+
+SSO is optional and disabled by default. When SSO is off, users log in with a local
+username/password account only.
+
+**Bootstrap via environment (optional):**
+- Set `SSO_ENABLED=true` (or another truthy value) in `.env` to turn on SSO.
+- Set `SSO_PROVIDERS` to a comma-separated list (e.g. `google,microsoft`).
+- For each provider you enable, configure the corresponding client ID/secret and
+  discovery URL, for example:
+  - `SSO_GOOGLE_CLIENT_ID`, `SSO_GOOGLE_CLIENT_SECRET`, `SSO_GOOGLE_DISCOVERY_URL`
+  - `SSO_MICROSOFT_TENANT_ID`, `SSO_MICROSOFT_CLIENT_ID`, `SSO_MICROSOFT_CLIENT_SECRET`, `SSO_MICROSOFT_DISCOVERY_URL`
+
+On first run, these values are used to seed the app's SSO configuration. After that,
+you should manage SSO primarily via the admin UI.
+
+**Using the SSO settings UI:**
+1. Log in as an admin user (the initial `id=1` user is marked admin by default).
+2. Click the **Settings** (⚙️) button in the sidebar.
+3. In the **Single Sign-On (SSO)** page you can:
+   - Enable/disable SSO and choose which providers are active.
+   - Decide whether local username/password logins are allowed when SSO is enabled.
+   - Control whether new users can be auto-created from SSO logins.
+   - Restrict SSO to specific verified email domains.
+   - Configure Google and Microsoft OIDC client details and see the exact redirect URIs to
+     register in each IdP.
+   - Customize the SSO caption text shown on the login page.
+
+The login page automatically shows/hides SSO buttons and providers based on this
+configuration. If SSO is enforced and local login is disabled, username/password
+logins will be rejected with a clear error message.
+
 #### Using Perplexity MCP with CrewAI agents
 
 - To enable MCP-based venue search by configuration only, set `USE_PERPLEXITY_MCP=true`

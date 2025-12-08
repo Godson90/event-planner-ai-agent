@@ -208,36 +208,58 @@ def validate_event_details(event_details: Dict[str, Any]) -> None:
     logger.info("Event details validation passed")
 
 
-def initialize_crew() -> tuple[Crew, Agents, EventPlanner]:
-    """
-    Initialize and return the event planning crew with agents and tasks.
+def initialize_crew(mode: str = "basic") -> tuple[Crew, Agents, EventPlanner]:
+    """Initialize and return the event planning crew with agents and tasks.
+
+    Args:
+        mode: Logical crew configuration key. Supported values:
+            - "basic" (default): venue + logistics only
+            - "full": venue + logistics + marketing + vendor outreach
 
     Returns:
         Tuple containing the crew, agents instance, and tasks instance
     """
-    logger.info("Initializing Event Planning Crew")
+    normalized_mode = (mode or "basic").strip().lower()
+    logger.info("Initializing Event Planning Crew with mode=%s", normalized_mode)
 
     # Initialize agents and tasks
     agents = Agents()
     tasks = EventPlanner()
 
-    # Build agents - only venue and logistics
+    # Core agents/tasks
     venue_coordinator = agents.venue_cordinator_agent()
     logistic_manager = agents.logistic_manager_agent()
-
-    # Build tasks - only venue and logistics
     venue = tasks.venue_task
     logistics = tasks.logistics_task
 
-    # Assemble crew - simplified to venue and service providers only
-    crew = Crew(
-        agents=[venue_coordinator, logistic_manager],
-        tasks=[venue, logistics],
-        verbose=True,
-        memory=True,
-    )
+    if normalized_mode in {"full", "event_full", "extended"}:
+        # Include additional agents/tasks for marketing and vendor outreach
+        marketing_agent = agents.marketing_communication_agent()
+        vendor_agent = agents.vendor_outreach_coordinator_agent()
+        marketing = tasks.marketing_task
+        vendor_outreach = tasks.vendor_outreach_task
 
-    logger.info("Event Planning Crew initialized successfully (Venue + Services)")
+        crew = Crew(
+            agents=[venue_coordinator, logistic_manager, marketing_agent, vendor_agent],
+            tasks=[venue, logistics, marketing, vendor_outreach],
+            verbose=True,
+            memory=True,
+        )
+        logger.info(
+            "Event Planning Crew initialized in FULL mode (Venue + Logistics + Marketing + Vendors)"
+        )
+    else:
+        # Default/basic configuration: venue + logistics only
+        crew = Crew(
+            agents=[venue_coordinator, logistic_manager],
+            tasks=[venue, logistics],
+            verbose=True,
+            memory=True,
+        )
+        logger.info(
+            "Event Planning Crew initialized in BASIC mode (Venue + Logistics)"
+        )
+
     return crew, agents, tasks
 
 

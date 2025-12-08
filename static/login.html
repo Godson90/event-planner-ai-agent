@@ -182,9 +182,14 @@
         }
 
         .logo {
-            font-size: 3rem;
             text-align: center;
             margin-bottom: 10px;
+        }
+
+        .logo img {
+            height: 88px;
+            width: auto;
+            filter: drop-shadow(0 0 10px rgba(15, 23, 42, 0.45));
         }
 
         .sso-section {
@@ -263,7 +268,7 @@
         </div>
         <div class="login-container">
         <div class="login-header">
-            <div class="logo">🎉</div>
+            <div class="logo"><img src="/static/event_ai_transparent.svg" alt="Event Planner AI logo"></div>
             <h1>Event Planner AI</h1>
             <p>Sign in to plan your events</p>
         </div>
@@ -303,13 +308,13 @@
         <div class="sso-section">
             <div class="sso-header">Or continue with</div>
             <div class="sso-buttons">
-                <button type="button" class="sso-button" onclick="window.location.href='/login/sso/google'">
+                <button type="button" class="sso-button" id="sso-google-btn" onclick="window.location.href='/login/sso/google'">
                     <span class="icon">
                         <img src="/static/Google_Favicon_2025.svg" alt="Google logo" class="sso-logo">
                     </span>
                     <span>Sign in with Google</span>
                 </button>
-                <button type="button" class="sso-button" onclick="window.location.href='/login/sso/microsoft'">
+                <button type="button" class="sso-button" id="sso-microsoft-btn" onclick="window.location.href='/login/sso/microsoft'">
                     <span class="icon">
                         <img src="/static/Microsoft_logo.svg" alt="Microsoft logo" class="sso-logo">
                     </span>
@@ -333,6 +338,64 @@
         const loginForm = document.getElementById('login-form');
         const loginBtn = document.getElementById('login-btn');
         const errorMessage = document.getElementById('error-message');
+        const ssoSection = document.querySelector('.sso-section');
+        const ssoGoogleBtn = document.getElementById('sso-google-btn');
+        const ssoMicrosoftBtn = document.getElementById('sso-microsoft-btn');
+        const ssoCaptionEl = document.querySelector('.sso-caption');
+
+        async function initSsoSection() {
+            if (!ssoSection) return;
+
+            try {
+                const response = await fetch('/api/auth/config');
+                if (!response.ok) {
+                    ssoSection.style.display = 'none';
+                    return;
+                }
+                const data = await response.json().catch(() => null);
+                if (!data || !data.success) {
+                    ssoSection.style.display = 'none';
+                    return;
+                }
+
+                const enabled = !!data.sso_enabled;
+                const providers = Array.isArray(data.enabled_providers) ? data.enabled_providers : [];
+                const caption = data.login_sso_caption || 'Single sign-on is managed by your organization.';
+
+                if (!enabled || providers.length === 0) {
+                    ssoSection.style.display = 'none';
+                    return;
+                }
+
+                if (ssoCaptionEl) {
+                    ssoCaptionEl.textContent = caption;
+                }
+
+                const hasGoogle = providers.includes('google');
+                const hasMicrosoft = providers.includes('microsoft');
+
+                if (ssoGoogleBtn) {
+                    ssoGoogleBtn.style.display = hasGoogle ? 'flex' : 'none';
+                }
+                if (ssoMicrosoftBtn) {
+                    ssoMicrosoftBtn.style.display = hasMicrosoft ? 'flex' : 'none';
+                }
+
+                // Hide entire section if neither provider is visible
+                if (!hasGoogle && !hasMicrosoft) {
+                    ssoSection.style.display = 'none';
+                } else {
+                    ssoSection.style.display = 'block';
+                }
+            } catch (err) {
+                console.error('Failed to load auth config:', err);
+                if (ssoSection) {
+                    ssoSection.style.display = 'none';
+                }
+            }
+        }
+
+        initSsoSection();
 
         loginForm.addEventListener('submit', async (e) => {
             e.preventDefault();

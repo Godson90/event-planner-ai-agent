@@ -1,0 +1,236 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Profile - Event Planner AI</title>
+    <link rel="stylesheet" href="/static/style.css">
+    <style>
+        /* Lightweight layout specific to profile page */
+        body {
+            background: radial-gradient(circle at top, #111827 0, #020617 45%, #000 100%);
+            height: 100vh;
+            overflow: hidden;
+        }
+        .profile-shell {
+            display: flex;
+            height: 100vh;
+            width: 100%;
+        }
+        .profile-main {
+            flex: 1;
+            display: flex;
+            flex-direction: column;
+            min-width: 0;
+        }
+        .profile-content {
+            flex: 1;
+            padding: 24px 24px 32px;
+            overflow-y: auto;
+            background: rgba(15, 23, 42, 0.98);
+        }
+        .profile-header {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            margin-bottom: 24px;
+        }
+        .profile-title {
+            font-size: 1.4rem;
+            font-weight: 600;
+            color: #f9fafb;
+        }
+        .profile-subtitle {
+            font-size: 0.9rem;
+            color: #9ca3af;
+        }
+        .profile-card-grid {
+            display: grid;
+            grid-template-columns: minmax(0, 2fr) minmax(0, 1.4fr);
+            gap: 16px;
+        }
+        .profile-card {
+            background: #020617;
+            border-radius: 16px;
+            border: 1px solid rgba(148, 163, 184, 0.3);
+            padding: 18px 18px 16px;
+        }
+        .profile-card h2 {
+            font-size: 1rem;
+            color: #e5e7eb;
+            margin-bottom: 4px;
+        }
+        .profile-card p.card-caption {
+            font-size: 0.85rem;
+            color: #9ca3af;
+            margin-bottom: 10px;
+        }
+        .profile-row {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            padding: 8px 0;
+            border-top: 1px solid rgba(31, 41, 55, 0.85);
+        }
+        .profile-row:first-of-type {
+            border-top: none;
+        }
+        .profile-label {
+            font-size: 0.85rem;
+            color: #9ca3af;
+        }
+        .profile-value {
+            font-size: 0.9rem;
+            color: #f9fafb;
+            max-width: 60%;
+            text-align: right;
+            word-break: break-all;
+        }
+        .profile-pill {
+            display: inline-flex;
+            padding: 4px 10px;
+            border-radius: 999px;
+            border: 1px solid rgba(129, 140, 248, 0.6);
+            font-size: 0.8rem;
+            color: #e5e7eb;
+            background: rgba(30, 64, 175, 0.4);
+        }
+        .profile-actions {
+            margin-top: 12px;
+            font-size: 0.8rem;
+            color: #9ca3af;
+        }
+        .profile-actions a {
+            color: #a5b4fc;
+            text-decoration: none;
+        }
+        .profile-actions a:hover {
+            text-decoration: underline;
+        }
+        .back-link {
+            color: #9ca3af;
+            font-size: 0.86rem;
+            text-decoration: none;
+        }
+        .back-link:hover {
+            color: #e5e7eb;
+        }
+        @media (max-width: 900px) {
+            .profile-card-grid {
+                grid-template-columns: minmax(0, 1fr);
+            }
+        }
+        @media (max-width: 640px) {
+            .profile-content {
+                padding: 18px 14px 24px;
+            }
+        }
+    </style>
+</head>
+<body>
+<div class="profile-shell">
+    <!-- Reuse sidebar for navigation and logout -->
+    <aside class="sidebar" id="sidebar">
+        <div class="sidebar-header">
+            <div class="sidebar-brand" aria-label="Event Planner AI">
+                <img src="/static/event_ai_transparent.svg" alt="Event Planner AI logo" class="sidebar-logo">
+                <span>Event Planner AI</span>
+            </div>
+            <p>Account</p>
+        </div>
+
+        <button class="new-chat-btn" type="button" onclick="window.location.href='/'">
+            <span>⬅️</span>
+            <span>Back to app</span>
+        </button>
+
+        <div class="history-container">
+            <h3>Account</h3>
+            <div class="history-list">
+                <div class="history-item">
+                    <div class="history-content">
+                        <div class="history-title">Profile</div>
+                        <div class="history-date">Name, email, workspace</div>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <button class="logout-btn" id="logout-btn">
+            <span>🚪</span>
+            <span>Logout</span>
+        </button>
+    </aside>
+
+    <div class="main-shell profile-main">
+        <header class="top-bar">
+            <div class="top-bar-left">
+                <span class="top-bar-title">Profile &amp; Account</span>
+            </div>
+            <div class="top-bar-right">
+                <a href="/" class="back-link">Back to Event Planner</a>
+            </div>
+        </header>
+
+        <main class="profile-content">
+            <div class="profile-header">
+                <div>
+                    <div class="profile-title" id="profile-username">Loading...</div>
+                    <div class="profile-subtitle" id="profile-email"></div>
+                </div>
+            </div>
+
+            <div class="profile-card-grid">
+                <section class="profile-card" aria-labelledby="profile-account-heading">
+                    <h2 id="profile-account-heading">Account</h2>
+                    <p class="card-caption">Basic information about your account.</p>
+                    <div class="profile-row">
+                        <div class="profile-label">Username</div>
+                        <div class="profile-value" id="profile-username-value">&mdash;</div>
+                    </div>
+                    <div class="profile-row">
+                        <div class="profile-label">Email</div>
+                        <div class="profile-value" id="profile-email-value">&mdash;</div>
+                    </div>
+                    <div class="profile-row">
+                        <div class="profile-label">Admin</div>
+                        <div class="profile-value"><span class="profile-pill" id="profile-admin-pill">&mdash;</span></div>
+                    </div>
+                </section>
+
+                <section class="profile-card" aria-labelledby="profile-workspace-heading">
+                    <h2 id="profile-workspace-heading">Workspace</h2>
+                    <p class="card-caption">Current tenant, plan, and usage in Event Planner AI.</p>
+                    <div class="profile-row">
+                        <div class="profile-label">Workspace ID</div>
+                        <div class="profile-value" id="profile-tenant-id">&mdash;</div>
+                    </div>
+                    <div class="profile-row">
+                        <div class="profile-label">Role</div>
+                        <div class="profile-value" id="profile-tenant-role">&mdash;</div>
+                    </div>
+                    <div class="profile-row">
+                        <div class="profile-label">Plan</div>
+                        <div class="profile-value" id="profile-plan-name">&mdash;</div>
+                    </div>
+                    <div class="profile-row">
+                        <div class="profile-label">Events this month</div>
+                        <div class="profile-value" id="profile-events-month">0</div>
+                    </div>
+                    <div class="profile-row">
+                        <div class="profile-label">Total events</div>
+                        <div class="profile-value" id="profile-events-total">0</div>
+                    </div>
+                    <div class="profile-actions">
+                        <span>Workspace management will be available from settings in a future update. </span>
+                        <a href="/billing" class="back-link">Upgrade or manage plan</a>
+                    </div>
+                </section>
+            </div>
+        </main>
+    </div>
+</div>
+
+<script src="/static/profile.js"></script>
+</body>
+</html>

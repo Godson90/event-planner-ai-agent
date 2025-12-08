@@ -15,7 +15,7 @@ import secrets
 import hmac
 from urllib.parse import urlparse
 
-from flask import Flask, render_template, request, jsonify, send_from_directory, session, redirect, url_for, Response, stream_with_context, abort
+from flask import Flask, render_template, request, jsonify, send_from_directory, session, redirect, url_for, Response, stream_with_context, abort, has_request_context
 from flask_migrate import Migrate
 from werkzeug.exceptions import BadRequest
 from werkzeug.security import check_password_hash, generate_password_hash
@@ -27,6 +27,12 @@ from authlib.integrations.flask_client import OAuth
 load_dotenv()
 
 from config.settings import settings
+from src.web.sso_config_service import (
+    get_effective_sso_settings,
+    get_sso_config,
+    update_sso_config_from_payload,
+)
+from src.web.tenancy import ensure_default_tenant_for_user, get_default_membership
 
 # Verify OpenAI API key is set
 if not os.getenv('OPENAI_API_KEY'):
@@ -43,7 +49,22 @@ if not os.getenv('OPENAI_API_KEY'):
     raise RuntimeError("OPENAI_API_KEY environment variable is required")
 
 # Import database models
-from models import db, User, Event, UserIdentity, BlogPost, utcnow
+from models import (
+    db,
+    User,
+    Event,
+    UserIdentity,
+    BlogPost,
+    Tenant,
+    Crew,
+    CrewAgent,
+    Workflow,
+    WorkflowVersion,
+    Run,
+    RunStep,
+    Integration,
+    utcnow,
+)
 
 # Import from src modules
 from src.crews.event_planner.crew import (
@@ -54,7 +75,9 @@ from src.crews.event_planner.crew import (
 )
 from src.crews.event_planner.follow_up import (
     ConversationTurn,
+    VariantAnswer,
     generate_follow_up_answer,
+    generate_multi_variant_follow_up_answers,
 )
 from src.tools.perplexity_mcp import PerplexityMCPVenueSearchTool
 from src.utils.document_generator import generate_documents
@@ -118,51 +141,55 @@ app.permanent_session_lifetime = timedelta(
 def _register_sso_providers() -> None:
     """Register configured SSO providers with the Authlib OAuth client.
 
-    Currently supports Google OIDC; additional providers can be added as
-    needed using the same pattern.
+    Uses the persisted SsoConfig settings (via get_effective_sso_settings)
+    rather than reading directly from environment variables.
     """
-    if not settings.SSO_ENABLED:
+    ACTIVE_SSO_PROVIDERS.clear()
+
+    effective = get_effective_sso_settings()
+    if not effective.sso_enabled:
         return
 
     # Google OIDC provider
     if (
-        'google' in settings.SSO_PROVIDERS
-        and settings.SSO_GOOGLE_CLIENT_ID
-        and settings.SSO_GOOGLE_CLIENT_SECRET
+        'google' in effective.enabled_providers
+        and effective.google_client_id
+        and effective.google_client_secret
+        and effective.google_discovery_url
     ):
         oauth.register(
             name='google',
-            client_id=settings.SSO_GOOGLE_CLIENT_ID,
-            client_secret=settings.SSO_GOOGLE_CLIENT_SECRET,
-            server_metadata_url=settings.SSO_GOOGLE_DISCOVERY_URL,
+            client_id=effective.google_client_id,
+            client_secret=effective.google_client_secret,
+            server_metadata_url=effective.google_discovery_url,
             client_kwargs={'scope': 'openid email profile'},
         )
         ACTIVE_SSO_PROVIDERS.add('google')
 
     # Microsoft Entra ID (Azure AD) OIDC provider
     if (
-        'microsoft' in settings.SSO_PROVIDERS
-        and settings.SSO_MICROSOFT_CLIENT_ID
-        and settings.SSO_MICROSOFT_CLIENT_SECRET
+        'microsoft' in effective.enabled_providers
+        and effective.microsoft_client_id
+        and effective.microsoft_client_secret
+        and effective.microsoft_discovery_url
     ):
         oauth.register(
             name='microsoft',
-            client_id=settings.SSO_MICROSOFT_CLIENT_ID,
-            client_secret=settings.SSO_MICROSOFT_CLIENT_SECRET,
-            server_metadata_url=settings.SSO_MICROSOFT_DISCOVERY_URL,
+            client_id=effective.microsoft_client_id,
+            client_secret=effective.microsoft_client_secret,
+            server_metadata_url=effective.microsoft_discovery_url,
             client_kwargs={'scope': 'openid email profile'},
         )
         ACTIVE_SSO_PROVIDERS.add('microsoft')
 
 
 logger = LOGGER
-_register_sso_providers()
-# Temporary SSO config debug logging
-logger.info("SSO_ENABLED=%s", settings.SSO_ENABLED)
-logger.info("SSO_PROVIDERS=%s", settings.SSO_PROVIDERS)
-logger.info("ACTIVE_SSO_PROVIDERS=%s", ACTIVE_SSO_PROVIDERS)
 # In-memory storage for task status (use Redis/DB for production)
 tasks: Dict[str, Dict[str, Any]] = {}
+
+# Simple background worker configuration for generic /api/v1 runs.
+RUN_WORKER_POLL_SECONDS = int(os.getenv('RUN_WORKER_POLL_SECONDS', '5'))
+_run_worker_started = False
 
 # History storage directory
 HISTORY_DIR = 'event_history'
@@ -186,8 +213,8 @@ def validate_task_id(task_id: str) -> bool:
     """Validate that the task_id looks like a UUIDv4 string."""
     return bool(TASK_ID_RE.match(task_id))
 
-
 # Authentication decorator
+
 def login_required(f):
     @wraps(f)
     def decorated_function(*args, **kwargs):
@@ -199,6 +226,104 @@ def login_required(f):
         return f(*args, **kwargs)
     return decorated_function
 
+
+def get_current_user() -> Optional[User]:
+    """Return the currently authenticated user, if any."""
+    user_id = session.get('user_id')
+    if not user_id:
+        return None
+    return User.query.get(user_id)
+
+
+def _set_active_tenant_for_session(user: User) -> None:
+    """Ensure the user has a default tenant and persist it in the session.
+
+    This provides a minimal, backward-compatible tenant selection model for
+    the first multi-tenant iteration:
+
+    - On first signup/login, a personal workspace Tenant is created for the
+      user (with an "org_admin" role) when no membership exists yet.
+    - On subsequent logins, the user's default TenantMembership determines
+      the active tenant and role.
+
+    The active tenant information is stored on the Flask session so that
+    downstream handlers can use it for authorization and data scoping.
+    """
+
+    if not user or not user.id:
+        return
+
+    membership = get_default_membership(user)
+    if membership is None or membership.tenant is None or not membership.tenant.is_active:
+        # Bootstrap a default tenant/workspace for this user.
+        tenant = ensure_default_tenant_for_user(user, make_admin=bool(user.is_admin))
+        tenant_id = tenant.id
+        role = "org_admin" if user.is_admin else "viewer"
+    else:
+        tenant = membership.tenant
+        tenant_id = tenant.id
+        role = membership.role or "viewer"
+        try:
+            membership.last_accessed_at = utcnow()
+            db.session.add(membership)
+            db.session.commit()
+        except Exception:
+            db.session.rollback()
+
+    session['tenant_id'] = tenant_id
+    session['tenant_role'] = role
+
+
+def _get_active_tenant_id(user: Optional[User]) -> Optional[int]:
+    """Return the active tenant_id for the current session/user.
+
+    If the session does not yet have tenant context, this will attempt to
+    bootstrap it using the user's default TenantMembership. Returns None if
+    a tenant cannot be determined.
+    """
+    if not user or not user.id:
+        return None
+
+    tenant_id = session.get('tenant_id')
+    if tenant_id is not None:
+        return tenant_id
+
+    try:
+        _set_active_tenant_for_session(user)
+    except Exception as exc:  # noqa: BLE001
+        logger.error(
+            "Failed to initialize tenant context for user %s: %s",
+            getattr(user, "username", user.id),
+            exc,
+            exc_info=True,
+        )
+        return None
+
+    return session.get('tenant_id')
+
+
+def admin_required(f):
+    """Decorator for endpoints that require an admin user.
+
+    This wraps login_required and then checks the User.is_admin flag.
+    """
+
+    @wraps(f)
+    def wrapper(*args, **kwargs):
+        if 'logged_in' not in session:
+            return jsonify({
+                'success': False,
+                'error': 'Authentication required',
+            }), 401
+        user = get_current_user()
+        if not user or not user.is_admin:
+            return jsonify({
+                'success': False,
+                'error': 'Admin privileges required',
+            }), 403
+        return f(*args, **kwargs)
+
+    return wrapper
 
 def _success_response(message: str, data: Optional[Dict[str, Any]] = None, status_code: int = 200):
     """Helper for standardized success responses from JSON APIs."""
@@ -354,13 +479,16 @@ def _link_sso_identity(
     email: str | None,
     email_verified: bool,
     claims: Dict[str, Any],
+    *,
+    allow_sso_signup: bool = True,
 ) -> User:
     """Find or create a User and UserIdentity for an SSO login.
 
     The algorithm is:
     - If a UserIdentity exists for (provider, subject), reuse its user.
     - Else if an existing user has the same email, link the identity there.
-    - Else create a new SSO-only user and associated identity.
+    - Else create a new SSO-only user and associated identity when
+      ``allow_sso_signup`` is True; otherwise, fail.
     """
     now = utcnow()
 
@@ -387,6 +515,10 @@ def _link_sso_identity(
         user = User.query.filter_by(email=normalized_email).first()
 
     if user is None:
+        if not allow_sso_signup:
+            # Admin policy prohibits auto-provisioning new accounts from SSO.
+            raise RuntimeError("SSO signup is disabled by configuration")
+
         # Derive a base username from preferred_username, email local-part, or provider.
         preferred = (claims.get('preferred_username') or '').strip()
         if not preferred and normalized_email:
@@ -430,8 +562,15 @@ def _link_sso_identity(
     return user
 
 
-def save_to_history(task_id: str, event_details: Dict[str, Any], result: str, venue_data: Optional[Dict], user_id: int) -> None:
-    """Save event to database.
+def save_to_history(
+    task_id: str,
+    event_details: Dict[str, Any],
+    result: str,
+    venue_data: Optional[Dict],
+    user_id: int,
+    tenant_id: Optional[int] = None,
+) -> None:
+    """Save event to database, scoped to the active tenant.
     
     Args:
         task_id: Unique task identifier
@@ -444,6 +583,23 @@ def save_to_history(task_id: str, event_details: Dict[str, Any], result: str, ve
         if not user_id:
             logger.error(f"Cannot save event {task_id}: No user_id provided")
             return
+
+        # Prefer explicit tenant_id when provided (e.g., from background
+        # workers or threads where the Flask request context is not
+        # available). Fall back to session when we are in a request
+        # context, otherwise leave tenant_id as None.
+        if tenant_id is None:
+            if has_request_context():
+                tenant_id = session.get('tenant_id')
+            else:
+                tenant_id = None
+
+        if tenant_id is None:
+            # For legacy sessions that somehow lack tenant context, we log
+            # and continue without setting tenant_id to avoid data loss.
+            logger.warning(
+                f"Saving event {task_id} without tenant_id; this should be rare",
+            )
         
         # Parse primary (single) date if present
         tentative_date = None
@@ -471,6 +627,7 @@ def save_to_history(task_id: str, event_details: Dict[str, Any], result: str, ve
         event = Event(
             task_id=task_id,
             user_id=user_id,
+            tenant_id=tenant_id,
             event_topic=event_details.get('event_topic', ''),
             event_description=event_details.get('event_description'),
             event_city=event_details.get('event_city'),
@@ -529,8 +686,14 @@ def get_history_list() -> List[Dict[str, Any]]:
             logger.warning("Cannot get history: No user_id in session")
             return []
         
-        # Query events for this user, ordered by created_at descending
-        events = Event.query.filter_by(user_id=user_id).order_by(Event.created_at.desc()).all()
+        # Query events for this user and active tenant, ordered by created_at descending
+        tenant_id = session.get('tenant_id')
+
+        query = Event.query.filter_by(user_id=user_id)
+        if tenant_id is not None:
+            query = query.filter_by(tenant_id=tenant_id)
+
+        events = query.order_by(Event.created_at.desc()).all()
         
         return [event.to_dict(include_result=False) for event in events]
     except Exception as e:
@@ -570,7 +733,9 @@ def run_crew_async(task_id: str, event_details: Dict[str, Any], user_id: int) ->
         add_stream_message(task_id, '🤖 Initializing AI agents...', 'status')
         add_stream_message(task_id, '✅ Venue Location Specialist activated', 'status')
         add_stream_message(task_id, '✅ Event Services Coordinator activated', 'status')
-        crew, agents, task_manager = initialize_crew()
+        # Choose crew configuration based on optional model_key provided
+        model_key = (event_details.get('model_key') or 'basic') if isinstance(event_details, dict) else 'basic'
+        crew, agents, task_manager = initialize_crew(model_key)
 
         # Log tools configured for each agent to aid manual verification
         try:
@@ -582,45 +747,70 @@ def run_crew_async(task_id: str, event_details: Dict[str, Any], user_id: int) ->
         except Exception as log_exc:
             logger.warning("Failed to log agent tools for task %s: %s", task_id, log_exc)
 
-        # Run crew workflow
-        tasks[task_id]['message'] = 'Finding venue and service providers...'
-        add_stream_message(task_id, f'📍 Searching for venues in {event_details.get("event_city", "your city")}...', 'status')
-        add_stream_message(task_id, f'🍽️ Finding catering and equipment providers...', 'status')
-        add_stream_message(task_id, '📞 Gathering contact information and pricing...', 'status')
+        # Run crew workflow three times to produce three complete plan options.
+        tasks[task_id]['message'] = 'Finding venue and service providers (multiple options)...'
+        add_stream_message(task_id, f'📍 Searching for venues in {event_details.get("event_city", "your city")} (Option 1 of 3)...', 'status')
+        add_stream_message(task_id, f'🍽️ Finding catering and equipment providers (Option 1 of 3)...', 'status')
+        add_stream_message(task_id, '📞 Gathering contact information and pricing (Option 1 of 3)...', 'status')
 
-        # Get result in markdown format first (crew runs once)
-        markdown_result = run_event_crew(crew, event_details, output_format='markdown')
+        variant_markdowns: List[str] = []
+        num_variants = 3
 
-        # Convert to HTML for streaming display
-        from src.utils.markdown_to_html import markdown_to_html
-        html_result = markdown_to_html(markdown_result)
+        # We re-initialize the crew for each variant to avoid cross-run memory
+        # effects while still using the same logical configuration.
+        for idx in range(num_variants):
+            if idx > 0:
+                # Status updates for subsequent options
+                label = f'Option {idx + 1} of {num_variants}'
+                add_stream_message(task_id, f'🔁 Running additional event plan variant ({label})...', 'status')
 
-        # Load venue details if available
+            crew_i, agents_i, task_manager_i = initialize_crew(model_key)
+            logger.info("Task %s: Running event planning variant %s/%s", task_id, idx + 1, num_variants)
+            md = run_event_crew(crew_i, event_details, output_format='markdown')
+            variant_markdowns.append(md.strip())
+
+        # Combine the three markdown variants into a single document with
+        # clear headings so history/downloads remain a single artifact.
+        combined_parts: List[str] = []
+        for idx, md in enumerate(variant_markdowns, start=1):
+            option_title = f"# Option {idx}\n"
+            combined_parts.append(option_title + "\n" + md)
+        markdown_result = "\n\n---\n\n".join(combined_parts)
+
+        # Load venue details if available (from the last run); for now we
+        # expose a single venue_data blob alongside the combined plan.
         add_stream_message(task_id, '📋 Compiling venue and service details...', 'status')
         venue_data = load_venue_details('venue_details.json')
 
-        # Stream the HTML result incrementally
-        add_stream_message(task_id, '✍️ Preparing venue and service provider details...', 'status')
+        # Convert individual variants to HTML and stream as a grouped
+        # multi-card layout that matches the follow-up multi-variant UI.
+        add_stream_message(task_id, '✍️ Preparing multi-option venue and service provider details...', 'status')
 
-        # Split HTML by block-level tags for incremental streaming
-        import re
+        from src.utils.markdown_to_html import markdown_to_html
 
-        # Find all complete HTML blocks (paragraph, heading, or list)
-        pattern = r'(<h[123]>.*?</h[123]>|<p>.*?</p>|<ul>.*?</ul>)'
-        blocks = re.findall(pattern, html_result, re.DOTALL)
+        group_parts: List[str] = []
+        group_parts.append('<div class="multi-variant-group">')
+        for idx, md in enumerate(variant_markdowns, start=1):
+            label = f"Option {idx} – Complete event plan"
+            description = "Full event plan generated by the event-planning crew."
+            body_html = markdown_to_html(md)
+            card_html = (
+                '<div class="variant-card">'
+                '<div class="variant-header">'
+                f'<div class="variant-label">{label}</div>'
+                f'<div class="variant-description">{description}</div>'
+                '</div>'
+                f'<div class="variant-body">{body_html}</div>'
+                '</div>'
+            )
+            group_parts.append(card_html)
+        group_parts.append('</div>')
 
-        if blocks:
-            # Stream each HTML block separately
-            for block in blocks:
-                if block.strip():
-                    add_stream_message(task_id, block, 'content')
-                    time.sleep(0.1)
-        else:
-            # Fallback: stream entire result
-            add_stream_message(task_id, html_result, 'content')
+        group_html = "".join(group_parts)
+        add_stream_message(task_id, group_html, 'content')
 
-        # Generate documents in DOCX format using markdown version
-        add_stream_message(task_id, '📄 Generating downloadable documents...', 'status')
+        # Generate documents in DOCX format using the combined markdown
+        add_stream_message(task_id, '📄 Generating downloadable documents (all options)...', 'status')
         base_filename = f"event_plan_{task_id}"
         generated_files = generate_documents(
             content=markdown_result,
@@ -629,9 +819,14 @@ def run_crew_async(task_id: str, event_details: Dict[str, Any], user_id: int) ->
             venue_data=venue_data
         )
 
-        # Save to history (use markdown for storage)
+        # Save to history (use markdown for storage). We must not rely on
+        # Flask's session proxy here, because this background thread does
+        # not run under a request context. Capture tenant_id from the
+        # current session before starting the thread and pass it
+        # explicitly instead.
+        tenant_id = tasks[task_id].get('tenant_id')
         with app.app_context():
-            save_to_history(task_id, event_details, markdown_result, venue_data, user_id)
+            save_to_history(task_id, event_details, markdown_result, venue_data, user_id, tenant_id=tenant_id)
 
         # Update task status
         add_stream_message(task_id, '🎉 Event planning completed successfully!', 'status')
@@ -668,6 +863,17 @@ def login_page():
     return send_from_directory('static', 'login.html')
 
 
+@app.route('/profile')
+@login_required
+def profile_page():
+    """Serve the dedicated Profile / Account page.
+
+    The profile frontend (static/profile.html + profile.js) is responsible
+    for calling /api/profile and rendering user + tenant details.
+    """
+    return send_from_directory('static', 'profile.html')
+
+
 @app.route('/login/sso/<provider>')
 def login_sso(provider: str):
     """Start SSO login flow for the given provider.
@@ -675,7 +881,11 @@ def login_sso(provider: str):
     When SSO is disabled or the provider is not configured, this falls
     back to the standard login page.
     """
-    if not settings.SSO_ENABLED:
+    if not ACTIVE_SSO_PROVIDERS:
+        _register_sso_providers()
+
+    effective = get_effective_sso_settings()
+    if not effective.sso_enabled:
         logger.info("login_sso: SSO disabled; redirecting to login_page")
         return redirect(url_for('login_page'))
 
@@ -703,11 +913,15 @@ def login_sso(provider: str):
     logger.info("login_sso: using redirect_uri=%s for provider=%s", redirect_uri, provider)
     return client.authorize_redirect(redirect_uri)
 
-
 @app.route('/auth/callback/<provider>')
+
 def sso_callback(provider: str):
     """Handle SSO callback, link identity, and create a session."""
-    if not settings.SSO_ENABLED:
+    if not ACTIVE_SSO_PROVIDERS:
+        _register_sso_providers()
+
+    effective = get_effective_sso_settings()
+    if not effective.sso_enabled:
         logger.info("sso_callback: SSO disabled; redirecting to login_page")
         return redirect(url_for('login_page'))
 
@@ -763,6 +977,23 @@ def sso_callback(provider: str):
         logger.error("SSO callback missing subject for provider %s", provider)
         return redirect(url_for('login_page'))
 
+    # Enforce optional domain restrictions when configured.
+    if effective.allowed_email_domains:
+        if not email or not email_verified:
+            logger.warning(
+                "SSO callback rejected for provider %s due to missing/unenverified email (domains restricted)",
+                provider,
+            )
+            return redirect(url_for('login_page'))
+        domain = email.split('@')[-1].lower()
+        if domain not in effective.allowed_email_domains:
+            logger.warning(
+                "SSO callback rejected for provider %s due to disallowed domain %s",
+                provider,
+                domain,
+            )
+            return redirect(url_for('login_page'))
+
     try:
         user = _link_sso_identity(
             provider=provider,
@@ -770,6 +1001,7 @@ def sso_callback(provider: str):
             email=email,
             email_verified=email_verified,
             claims=claims,
+            allow_sso_signup=effective.allow_sso_signup,
         )
     except Exception as exc:  # noqa: BLE001
         logger.error("Failed to link SSO identity for provider %s: %s", provider, exc, exc_info=True)
@@ -780,6 +1012,12 @@ def sso_callback(provider: str):
     session['user_id'] = user.id
     session['username'] = user.username
 
+    # Ensure tenant context is available for this session
+    try:
+        _set_active_tenant_for_session(user)
+    except Exception as exc:  # noqa: BLE001
+        logger.error("Failed to initialize tenant for SSO user %s: %s", user.username, exc, exc_info=True)
+
     # Compute redirect target
     next_url = session.pop('sso_next', None)
     if not next_url or not isinstance(next_url, str) or not next_url.startswith('/') or next_url.startswith('//'):
@@ -788,13 +1026,27 @@ def sso_callback(provider: str):
     logger.info("User %s (ID: %s) logged in via SSO provider %s", user.username, user.id, provider)
     return redirect(next_url)
 
-
 @app.route('/signup')
+
 def signup_page():
     """Serve signup page."""
     if 'logged_in' in session:
         return redirect(url_for('index'))
     return send_from_directory('static', 'signup.html')
+
+
+@app.route('/settings')
+@login_required
+def settings_page():
+    """Serve admin settings page shell (actual access enforced by API)."""
+    return send_from_directory('static', 'settings.html')
+
+
+@app.route('/billing')
+@login_required
+def billing_page():
+    """Serve placeholder Billing & Plans page for upgrade CTA."""
+    return send_from_directory('static', 'billing.html')
 
 
 @app.route('/blog')
@@ -908,6 +1160,726 @@ def reset_password_page():
         return redirect(url_for('index'))
     return send_from_directory('static', 'reset_password.html')
 
+@app.route('/api/profile', methods=['GET'])
+@login_required
+def profile() -> Response:
+    """Return profile + plan/usage info for the current user.
+
+    This endpoint is used by the main app shell header and the dedicated
+    profile page to render user, workspace, and basic usage details.
+    """
+    user = get_current_user()
+    if not user:
+        return _error_response('Authentication required', status_code=401)
+
+    # Ensure tenant context is initialized for existing users that may
+    # predate the multi-tenant rollout.
+    _set_active_tenant_for_session(user)
+
+    tenant_id = session.get('tenant_id')
+    tenant_role = session.get('tenant_role')
+
+    tenant = Tenant.query.get(tenant_id) if tenant_id is not None else None
+    plan_name = (tenant.plan if tenant and tenant.plan else 'standard').lower()
+    plan_label_map = {
+        'free': 'Free',
+        'standard': 'Standard',
+        'pro': 'Pro',
+        'enterprise': 'Enterprise',
+    }
+    plan_label = plan_label_map.get(plan_name, plan_name.title())
+
+    # Simple static per-plan monthly event limits for display purposes.
+    plan_limits = {
+        'free': 5,
+        'standard': 20,
+        'pro': 100,
+        'enterprise': None,  # treated as unlimited
+    }
+    monthly_event_limit = plan_limits.get(plan_name)
+
+    # Simple usage metrics scoped to this user and active tenant.
+    try:
+        from_date = utcnow().replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        base_query = Event.query.filter_by(user_id=user.id)
+        if tenant_id is not None:
+            base_query = base_query.filter_by(tenant_id=tenant_id)
+
+        events_total = base_query.count()
+        events_this_month = base_query.filter(Event.created_at >= from_date).count()
+    except Exception:
+        # On any unexpected DB error, fall back to zeros so the profile
+        # endpoint still succeeds.
+        events_total = 0
+        events_this_month = 0
+
+    return _success_response(
+        'Profile fetched successfully.',
+        data={
+            'user': {
+                'id': user.id,
+                'username': user.username,
+                'email': user.email,
+                'is_admin': bool(user.is_admin),
+            },
+            'tenant': {
+                'id': tenant_id,
+                'role': tenant_role,
+'plan': {
+                    'name': plan_name,
+                    'label': plan_label,
+                    'monthly_event_limit': monthly_event_limit,
+                },
+            },
+            'usage': {
+                'events_total': events_total,
+                'events_this_month': events_this_month,
+            },
+        },
+    )
+
+
+# === API v1: Crews & Agents ===
+
+
+@app.route('/api/v1/crews', methods=['GET'])
+@login_required
+def api_v1_list_crews() -> Response:
+    """List crews for the active tenant (cursor-paginated).
+
+    Query params (all optional):
+      - search: filter by name/description substring
+      - tag:    filter by tag substring
+      - limit:  max number of items (default 20, max 100)
+      - cursor: opaque cursor representing the last seen crew id
+    """
+    user = get_current_user()
+    if not user:
+        return _error_response('Authentication required', status_code=401)
+
+    tenant_id = _get_active_tenant_id(user)
+    if tenant_id is None:
+        return _error_response('Tenant context is not available for this user.', status_code=400)
+
+    query = Crew.query.filter_by(tenant_id=tenant_id)
+
+    search = (request.args.get('search') or '').strip()
+    if search:
+        like = f"%{search}%"
+        query = query.filter((Crew.name.ilike(like)) | (Crew.description.ilike(like)))
+
+    tag = (request.args.get('tag') or '').strip()
+    if tag:
+        tag_like = f"%{tag}%"
+        query = query.filter(Crew.tags.ilike(tag_like))
+
+    # Basic cursor pagination using the integer crew id as the cursor token.
+    cursor_raw = request.args.get('cursor')
+    if cursor_raw:
+        try:
+            last_id = int(cursor_raw)
+            query = query.filter(Crew.id > last_id)
+        except ValueError:
+            # Ignore invalid cursor and treat as no cursor
+            pass
+
+    try:
+        limit = int(request.args.get('limit', 20))
+    except ValueError:
+        limit = 20
+    limit = max(1, min(limit, 100))
+
+    crews = (
+        query.order_by(Crew.id.asc())
+        .limit(limit + 1)
+        .all()
+    )
+
+    has_more = len(crews) > limit
+    items = crews[:limit]
+    next_cursor = str(items[-1].id) if has_more and items else None
+
+    return _success_response(
+        'Crews fetched successfully.',
+        data={
+            'items': [c.to_dict() for c in items],
+            'next_cursor': next_cursor,
+        },
+    )
+
+
+@app.route('/api/v1/crews', methods=['POST'])
+@login_required
+@csrf_protect
+def api_v1_create_crew() -> Response:
+    """Create a new crew under the active tenant."""
+    user = get_current_user()
+    if not user:
+        return _error_response('Authentication required', status_code=401)
+
+    tenant_id = _get_active_tenant_id(user)
+    if tenant_id is None:
+        return _error_response('Tenant context is not available for this user.', status_code=400)
+
+    data = request.get_json(silent=True) or {}
+
+    name = (data.get('name') or '').strip()
+    description = (data.get('description') or '').strip() or None
+    default_model = (data.get('default_model') or '').strip() or None
+    visibility = (data.get('visibility') or 'private').strip().lower()
+
+    field_errors: Dict[str, str] = {}
+
+    if not name:
+        field_errors['name'] = 'Name is required.'
+
+    if visibility not in {'private', 'public', 'link_only'}:
+        field_errors['visibility'] = 'Visibility must be one of private, public, or link_only.'
+
+    tags_raw = data.get('tags') or []
+    tags_list: List[str] = []
+    if isinstance(tags_raw, list):
+        tags_list = [str(t).strip() for t in tags_raw if str(t).strip()]
+    elif isinstance(tags_raw, str):
+        tags_list = [t.strip() for t in tags_raw.split(',') if t.strip()]
+
+    if field_errors:
+        return _error_response('Validation failed.', field_errors=field_errors, status_code=400)
+
+    try:
+        crew = Crew(
+            tenant_id=tenant_id,
+            name=name,
+            description=description,
+            default_model=default_model,
+            visibility=visibility,
+        )
+        if tags_list:
+            crew.set_tags_from_list(tags_list)
+
+        db.session.add(crew)
+        db.session.commit()
+    except Exception as exc:  # noqa: BLE001
+        db.session.rollback()
+        logger.error('Failed to create crew: %s', exc, exc_info=True)
+        return _error_response('Failed to create crew.', status_code=500)
+
+    return _success_response(
+        'Crew created successfully.',
+        data=crew.to_dict(),
+        status_code=201,
+    )
+
+
+@app.route('/api/v1/crews/<int:crew_id>/agents', methods=['PUT'])
+@login_required
+@csrf_protect
+def api_v1_replace_crew_agents(crew_id: int) -> Response:
+    """Replace the list of agents for a crew.
+
+    The payload is of the form::
+
+        {
+            "agents": [
+                {
+                    "id": "agent_key",
+                    "name": "Agent Name",
+                    "role": "Role description",
+                    "system_prompt": "...",
+                    "model": "gpt-4.1-mini",
+                    "temperature": 0.3,
+                    "tools": ["web_search"],
+                    "config": { ... }
+                },
+                ...
+            ]
+        }
+    """
+    user = get_current_user()
+    if not user:
+        return _error_response('Authentication required', status_code=401)
+
+    tenant_id = _get_active_tenant_id(user)
+    if tenant_id is None:
+        return _error_response('Tenant context is not available for this user.', status_code=400)
+
+    crew = Crew.query.filter_by(id=crew_id, tenant_id=tenant_id).first()
+    if not crew:
+        return _error_response('Crew not found.', status_code=404)
+
+    payload = request.get_json(silent=True) or {}
+    agents_payload = payload.get('agents')
+
+    if not isinstance(agents_payload, list):
+        return _error_response('Field "agents" must be a list.', status_code=400)
+
+    field_errors: Dict[str, str] = {}
+    normalized_agents: List[Dict[str, Any]] = []
+
+    for idx, raw in enumerate(agents_payload):
+        if not isinstance(raw, dict):
+            field_errors[f'agents[{idx}]'] = 'Each agent must be an object.'
+            continue
+
+        agent_id = (raw.get('id') or '').strip()
+        name = (raw.get('name') or '').strip()
+        role = (raw.get('role') or '').strip()
+        system_prompt = (raw.get('system_prompt') or '').strip()
+        model = (raw.get('model') or '').strip() or None
+        temperature_raw = raw.get('temperature')
+        tools_raw = raw.get('tools') or []
+        config_raw = raw.get('config') or {}
+
+        if not agent_id:
+            field_errors[f'agents[{idx}].id'] = 'Agent id is required.'
+        if not name:
+            field_errors[f'agents[{idx}].name'] = 'Name is required.'
+        if not role:
+            field_errors[f'agents[{idx}].role'] = 'Role is required.'
+        if not system_prompt:
+            field_errors[f'agents[{idx}].system_prompt'] = 'System prompt is required.'
+
+        temperature: Optional[float] = None
+        if temperature_raw is not None:
+            try:
+                temperature = float(temperature_raw)
+            except (TypeError, ValueError):
+                field_errors[f'agents[{idx}].temperature'] = 'Temperature must be a number.'
+
+        tools: List[str] = []
+        if isinstance(tools_raw, list):
+            tools = [str(t).strip() for t in tools_raw if str(t).strip()]
+
+        config: Dict[str, Any] = {}
+        if isinstance(config_raw, dict):
+            config = config_raw
+
+        normalized_agents.append(
+            {
+                'agent_key': agent_id,
+                'name': name,
+                'role': role,
+                'system_prompt': system_prompt,
+                'model': model,
+                'temperature': temperature,
+                'tools': tools,
+                'config': config,
+            }
+        )
+
+    if field_errors:
+        return _error_response('Validation failed.', field_errors=field_errors, status_code=400)
+
+    try:
+        # Remove existing agents for this crew/tenant
+        CrewAgent.query.filter_by(tenant_id=tenant_id, crew_id=crew.id).delete(synchronize_session=False)
+
+        # Insert new set
+        for agent_data in normalized_agents:
+            agent = CrewAgent(
+                tenant_id=tenant_id,
+                crew_id=crew.id,
+                agent_key=agent_data['agent_key'],
+                name=agent_data['name'],
+                role=agent_data['role'],
+                system_prompt=agent_data['system_prompt'],
+                model=agent_data['model'],
+                temperature=agent_data['temperature'],
+                tools=agent_data['tools'],
+                config=agent_data['config'],
+            )
+            db.session.add(agent)
+
+        db.session.commit()
+    except Exception as exc:  # noqa: BLE001
+        db.session.rollback()
+        logger.error('Failed to replace crew agents for crew_id=%s: %s', crew_id, exc, exc_info=True)
+        return _error_response('Failed to update crew agents.', status_code=500)
+
+    return _success_response(
+        'Crew agents updated successfully.',
+        data={
+            'crew_id': crew.id,
+            'agents': [a.to_dict() for a in CrewAgent.query.filter_by(tenant_id=tenant_id, crew_id=crew.id).order_by(CrewAgent.id.asc()).all()],
+        },
+    )
+
+
+# === API v1: Workflows & Runs ===
+
+
+@app.route('/api/v1/crews/<int:crew_id>/workflows/<string:workflow_slug>', methods=['PUT'])
+@login_required
+@csrf_protect
+def api_v1_upsert_workflow(crew_id: int, workflow_slug: str) -> Response:
+    """Create or update a workflow draft for a crew.
+
+    This follows the OpenAPI contract:
+
+        {
+          "name": "Market Research Pipeline",
+          "description": "...",
+          "version_label": "v1-draft",
+          "nodes": [...],
+          "edges": [...]
+        }
+    """
+    user = get_current_user()
+    if not user:
+        return _error_response('Authentication required', status_code=401)
+
+    tenant_id = _get_active_tenant_id(user)
+    if tenant_id is None:
+        return _error_response('Tenant context is not available for this user.', status_code=400)
+
+    crew = Crew.query.filter_by(id=crew_id, tenant_id=tenant_id).first()
+    if not crew:
+        return _error_response('Crew not found.', status_code=404)
+
+    payload = request.get_json(silent=True) or {}
+
+    name = (payload.get('name') or '').strip()
+    description = (payload.get('description') or '').strip() or None
+    version_label = (payload.get('version_label') or '').strip() or None
+    nodes = payload.get('nodes')
+    edges = payload.get('edges')
+
+    field_errors: Dict[str, str] = {}
+    if not name:
+        field_errors['name'] = 'Name is required.'
+    if not isinstance(nodes, list) or not nodes:
+        field_errors['nodes'] = 'nodes must be a non-empty array.'
+    if not isinstance(edges, list):
+        field_errors['edges'] = 'edges must be an array.'
+
+    if field_errors:
+        return _error_response('Validation failed.', field_errors=field_errors, status_code=400)
+
+    # Normalize slug: lowercased, strip spaces
+    slug = (workflow_slug or '').strip().lower()
+    if not slug:
+        return _error_response('workflow_slug is required.', status_code=400)
+
+    try:
+        workflow = Workflow.query.filter_by(
+            tenant_id=tenant_id,
+            crew_id=crew.id,
+            slug=slug,
+        ).first()
+
+        creating_new = workflow is None
+        if creating_new:
+            workflow = Workflow(
+                tenant_id=tenant_id,
+                crew_id=crew.id,
+                name=name,
+                slug=slug,
+                description=description,
+                status='draft',
+                created_by=user.id,
+            )
+            db.session.add(workflow)
+            db.session.flush()  # ensure workflow.id
+        else:
+            workflow.name = name
+            workflow.description = description
+            if workflow.status == 'archived':
+                workflow.status = 'draft'
+
+        # Determine next version number
+        if workflow.current_version is None:
+            next_version = 1
+        else:
+            next_version = workflow.current_version + 1
+
+        wf_version = WorkflowVersion(
+            tenant_id=tenant_id,
+            workflow_id=workflow.id,
+            version=next_version,
+            version_label=version_label,
+            nodes=nodes,
+            edges=edges,
+            status='draft',
+            created_by=user.id,
+        )
+        db.session.add(wf_version)
+
+        workflow.current_version = next_version
+        workflow.status = 'draft'
+
+        db.session.commit()
+
+    except Exception as exc:  # noqa: BLE001
+        db.session.rollback()
+        logger.error('Failed to upsert workflow for crew_id=%s slug=%s: %s', crew_id, slug, exc, exc_info=True)
+        return _error_response('Failed to save workflow.', status_code=500)
+
+    return _success_response(
+        'Workflow saved successfully.',
+        data=workflow.to_dict(include_graph=True),
+    )
+
+
+@app.route('/api/v1/workflows/<int:workflow_id>/publish', methods=['POST'])
+@login_required
+@csrf_protect
+def api_v1_publish_workflow(workflow_id: int) -> Response:
+    """Publish a workflow's current version.
+
+    Payload (optional):
+        {
+          "version_label": "v1",
+          "notes": "First production version"
+        }
+    """
+    user = get_current_user()
+    if not user:
+        return _error_response('Authentication required', status_code=401)
+
+    tenant_id = _get_active_tenant_id(user)
+    if tenant_id is None:
+        return _error_response('Tenant context is not available for this user.', status_code=400)
+
+    workflow = Workflow.query.filter_by(id=workflow_id, tenant_id=tenant_id).first()
+    if not workflow:
+        return _error_response('Workflow not found.', status_code=404)
+
+    if workflow.current_version is None:
+        return _error_response('Workflow has no versions to publish.', status_code=400)
+
+    payload = request.get_json(silent=True) or {}
+    version_label = (payload.get('version_label') or '').strip() or None
+
+    try:
+        wf_version = WorkflowVersion.query.filter_by(
+            workflow_id=workflow.id,
+            tenant_id=tenant_id,
+            version=workflow.current_version,
+        ).first()
+        if not wf_version:
+            return _error_response('Current workflow version not found.', status_code=404)
+
+        if version_label:
+            wf_version.version_label = version_label
+
+        wf_version.status = 'published'
+        workflow.status = 'published'
+
+        db.session.commit()
+
+    except Exception as exc:  # noqa: BLE001
+        db.session.rollback()
+        logger.error('Failed to publish workflow id=%s: %s', workflow_id, exc, exc_info=True)
+        return _error_response('Failed to publish workflow.', status_code=500)
+
+    return _success_response(
+        'Workflow published successfully.',
+        data=workflow.to_dict(include_graph=True),
+    )
+
+
+@app.route('/api/v1/workflows/<int:workflow_id>/runs', methods=['POST'])
+@login_required
+@csrf_protect
+def api_v1_create_run(workflow_id: int) -> Response:
+    """Start a run for a workflow.
+
+    Request body:
+        {
+          "input": { ... },
+          "run_options": {
+            "priority": "normal",
+            "timeout_seconds": 900,
+            "webhook_url": "https://...",
+            "idempotency_key": "client-run-123"
+          },
+          "metadata": { ... }
+        }
+    """
+    user = get_current_user()
+    if not user:
+        return _error_response('Authentication required', status_code=401)
+
+    tenant_id = _get_active_tenant_id(user)
+    if tenant_id is None:
+        return _error_response('Tenant context is not available for this user.', status_code=400)
+
+    workflow = Workflow.query.filter_by(id=workflow_id, tenant_id=tenant_id).first()
+    if not workflow:
+        return _error_response('Workflow not found.', status_code=404)
+
+    if workflow.current_version is None:
+        return _error_response('Workflow has no published versions.', status_code=400)
+
+    payload = request.get_json(silent=True) or {}
+
+    input_payload = payload.get('input')
+    if not isinstance(input_payload, dict):
+        return _error_response('Field "input" must be an object.', status_code=400)
+
+    run_options = payload.get('run_options') or {}
+    metadata = payload.get('metadata') or {}
+
+    webhook_url = (run_options.get('webhook_url') or '').strip() or None
+    idempotency_key = (run_options.get('idempotency_key') or '').strip() or None
+
+    # Basic idempotency per tenant+workflow
+    if idempotency_key:
+        existing = Run.query.filter_by(
+            tenant_id=tenant_id,
+            workflow_id=workflow.id,
+            idempotency_key=idempotency_key,
+        ).first()
+        if existing:
+            # Return the existing run instead of creating a new one
+            return _success_response(
+                'Run already exists for this idempotency_key.',
+                data=existing.to_dict(include_steps=True),
+            )
+
+    public_id = uuid.uuid4().hex
+
+    try:
+        run = Run(
+            public_id=public_id,
+            tenant_id=tenant_id,
+            workflow_id=workflow.id,
+            workflow_version=workflow.current_version,
+            status='queued',
+            input=input_payload,
+            error=None,
+            trigger_type='user',
+            trigger_source='api_v1',
+            meta=metadata or {},
+            created_by=user.id,
+            webhook_url=webhook_url,
+            idempotency_key=idempotency_key,
+        )
+        db.session.add(run)
+        db.session.commit()
+
+    except Exception as exc:  # noqa: BLE001
+        db.session.rollback()
+        logger.error('Failed to create run for workflow_id=%s: %s', workflow_id, exc, exc_info=True)
+        return _error_response('Failed to create run.', status_code=500)
+
+    # NOTE: Actual orchestration/worker dispatch is not yet wired; this
+    # endpoint only records the run in the database as "queued".
+
+    return _success_response(
+        'Run created successfully.',
+        data=run.to_dict(include_steps=True),
+        status_code=202,
+    )
+
+
+@app.route('/api/v1/runs/<string:run_id>', methods=['GET'])
+@login_required
+def api_v1_get_run(run_id: str) -> Response:
+    """Get run status and summary by public run id."""
+    user = get_current_user()
+    if not user:
+        return _error_response('Authentication required', status_code=401)
+
+    tenant_id = _get_active_tenant_id(user)
+    if tenant_id is None:
+        return _error_response('Tenant context is not available for this user.', status_code=400)
+
+    run = Run.query.filter_by(public_id=run_id, tenant_id=tenant_id).first()
+    if not run:
+        return _error_response('Run not found.', status_code=404)
+
+    return _success_response(
+        'Run fetched successfully.',
+        data=run.to_dict(include_steps=True),
+    )
+
+
+@app.route('/api/v1/runs/<string:run_id>/render', methods=['GET'])
+@login_required
+def api_v1_render_run(run_id: str) -> Response:
+    """Render an event-planner run's markdown plan as HTML for clients.
+
+    Only runs whose output.kind == "event_planner" are supported. Others
+    will receive a 400 error indicating that there is no renderable plan.
+    """
+    user = get_current_user()
+    if not user:
+        return _error_response('Authentication required', status_code=401)
+
+    tenant_id = _get_active_tenant_id(user)
+    if tenant_id is None:
+        return _error_response('Tenant context is not available for this user.', status_code=400)
+
+    run = Run.query.filter_by(public_id=run_id, tenant_id=tenant_id).first()
+    if not run:
+        return _error_response('Run not found.', status_code=404)
+
+    output = run.output or {}
+    if output.get('kind') != 'event_planner':
+        return _error_response('Run does not contain a renderable event plan.', status_code=400)
+
+    plan_markdown = output.get('plan_markdown') or ''
+    if not plan_markdown:
+        return _error_response('Run output is missing plan_markdown.', status_code=500)
+
+    try:
+        from src.utils.markdown_to_html import markdown_to_html
+
+        html = markdown_to_html(plan_markdown)
+    except Exception as exc:  # noqa: BLE001
+        logger.error('Failed to render run %s markdown to HTML: %s', run_id, exc, exc_info=True)
+        return _error_response('Failed to render plan.', status_code=500)
+
+    return _success_response(
+        'Run rendered successfully.',
+        data={
+'run_id': run.public_id,
+            'html': html,
+            'event_details': output.get('event_details') or {},
+            'venue_data': output.get('venue_data') or {},
+        },
+    )
+
+
+@app.route('/api/v1/runs/<string:run_id>/cancel', methods=['POST'])
+@login_required
+@csrf_protect
+def api_v1_cancel_run(run_id: str) -> Response:
+    """Mark a run as cancelled.
+
+    This does not yet signal any background worker; it simply updates the
+    stored status if the run is currently queued or running.
+    """
+    user = get_current_user()
+    if not user:
+        return _error_response('Authentication required', status_code=401)
+
+    tenant_id = _get_active_tenant_id(user)
+    if tenant_id is None:
+        return _error_response('Tenant context is not available for this user.', status_code=400)
+
+    run = Run.query.filter_by(public_id=run_id, tenant_id=tenant_id).first()
+    if not run:
+        return _error_response('Run not found.', status_code=404)
+
+    if run.status not in {'queued', 'running'}:
+        return _error_response('Only queued or running runs can be cancelled.', status_code=409)
+
+    try:
+        run.status = 'cancelled'
+        db.session.add(run)
+        db.session.commit()
+    except Exception as exc:  # noqa: BLE001
+        db.session.rollback()
+        logger.error('Failed to cancel run %s: %s', run_id, exc, exc_info=True)
+        return _error_response('Failed to cancel run.', status_code=500)
+
+    return _success_response(
+        'Run cancelled successfully.',
+        data=run.to_dict(include_steps=True),
+    )
+
 
 @app.route('/api/signup', methods=['POST'])
 
@@ -974,6 +1946,13 @@ def signup():
         db.session.add(new_user)
         db.session.commit()
 
+        # Bootstrap a default tenant/workspace for the new user so that
+        # downstream requests always have a tenant context.
+        try:
+            _set_active_tenant_for_session(new_user)
+        except Exception as exc:  # noqa: BLE001
+            logger.error("Failed to initialize tenant for new user %s: %s", username, exc, exc_info=True)
+
         logger.info("New user registered: %s (id=%s)", username, new_user.id)
 
         # Best-effort welcome email; failures are logged but do not block signup.
@@ -1005,8 +1984,8 @@ def signup():
         logger.error("Signup error: %s", e, exc_info=True)
         return _error_response('An error occurred during registration.', status_code=500)
 
-
 @app.route('/api/login', methods=['POST'])
+
 def login():
     """Handle login with database authentication and rate limiting."""
     ip = request.remote_addr or 'unknown'
@@ -1029,6 +2008,16 @@ def login():
     data = request.get_json() or {}
     username = (data.get('username') or '').strip()
     password = data.get('password') or ''
+
+    effective = get_effective_sso_settings()
+    if effective.sso_enabled and not effective.allow_local_login:
+        # When SSO is enforced, block local username/password logins.
+        attempt_info['count'] += 1
+        logger.info("Local login blocked for username %s because SSO is enforced", username)
+        return _error_response(
+            'Local login is disabled. Please use single sign-on to access your account.',
+            status_code=403,
+        )
 
     if not username or not password:
         attempt_info['count'] += 1
@@ -1078,6 +2067,12 @@ def login():
             session['user_id'] = user.id
             session['username'] = user.username
 
+            # Ensure tenant context is available for this session
+            try:
+                _set_active_tenant_for_session(user)
+            except Exception as exc:  # noqa: BLE001
+                logger.error("Failed to initialize tenant for admin login %s: %s", username, exc, exc_info=True)
+
             logger.info(f"Admin password login for {username} (ID: {user.id}) from IP {ip}")
             return jsonify({'success': True, 'message': 'Login successful'})
         except Exception as e:
@@ -1101,6 +2096,12 @@ def login():
         session['user_id'] = user.id
         session['username'] = user.username
 
+        # Ensure tenant context is available for this session
+        try:
+            _set_active_tenant_for_session(user)
+        except Exception as exc:  # noqa: BLE001
+            logger.error("Failed to initialize tenant for user %s: %s", username, exc, exc_info=True)
+
         logger.info("User %s (ID: %s) logged in from IP %s", username, user.id, ip)
         return _success_response('Login successful.')
 
@@ -1119,8 +2120,147 @@ def logout():
     logger.info("User %s logged out", username)
     return _success_response('Logged out successfully.')
 
+@app.route('/api/admin/sso-config', methods=['GET'])
+@admin_required
+def get_sso_config_admin() -> Response:
+    """Return current SSO configuration for the admin settings UI.
+
+    Secrets (client secrets) are not returned; instead, boolean flags indicate
+    whether a secret is already configured.
+    """
+    cfg = get_sso_config()
+    effective = get_effective_sso_settings()
+
+    data = {
+        'sso_enabled': effective.sso_enabled,
+        'enabled_providers': effective.enabled_providers,
+        'allow_local_login': effective.allow_local_login,
+        'allow_sso_signup': effective.allow_sso_signup,
+        'allowed_email_domains': cfg.allowed_email_domains or '',
+        'google_client_id': cfg.google_client_id or '',
+        'google_client_has_secret': bool(cfg.google_client_secret),
+        'google_discovery_url': cfg.google_discovery_url or settings.SSO_GOOGLE_DISCOVERY_URL,
+        'microsoft_tenant_id': cfg.microsoft_tenant_id or settings.SSO_MICROSOFT_TENANT_ID,
+        'microsoft_client_id': cfg.microsoft_client_id or '',
+        'microsoft_client_has_secret': bool(cfg.microsoft_client_secret),
+        'microsoft_discovery_url': cfg.microsoft_discovery_url or settings.SSO_MICROSOFT_DISCOVERY_URL,
+        'login_sso_caption': cfg.login_sso_caption or '',
+        'redirect_uris': {
+            'google': _build_external_url('sso_callback', provider='google'),
+            'microsoft': _build_external_url('sso_callback', provider='microsoft'),
+        },
+    }
+
+    return _success_response('SSO configuration fetched successfully.', data=data)
+
+
+@app.route('/api/admin/sso-config', methods=['PUT'])
+@admin_required
+@csrf_protect
+def update_sso_config_admin() -> Response:
+    """Update SSO configuration from the admin UI.
+
+    Performs basic validation and persists changes to the SsoConfig row.
+    """
+    payload = request.get_json(silent=True) or {}
+
+    cfg = get_sso_config()
+    field_errors: Dict[str, str] = {}
+
+    # Normalize and validate enabled providers
+    providers_raw = payload.get('enabled_providers', cfg.get_enabled_providers())
+    if isinstance(providers_raw, str):
+        providers = [p.strip().lower() for p in providers_raw.split(',') if p.strip()]
+    else:
+        providers = [str(p).strip().lower() for p in (providers_raw or []) if str(p).strip()]
+
+    allowed_providers = {'google', 'microsoft'}
+    invalid = [p for p in providers if p not in allowed_providers]
+    if invalid:
+        field_errors['enabled_providers'] = f"Unsupported providers: {', '.join(sorted(invalid))}"
+
+    # Determine effective booleans after update
+    sso_enabled = bool(payload.get('sso_enabled', cfg.sso_enabled))
+    allow_local_login = bool(payload.get('allow_local_login', cfg.allow_local_login))
+    allow_sso_signup = bool(payload.get('allow_sso_signup', cfg.allow_sso_signup))
+
+    # Basic domain validation (syntax only)
+    if 'allowed_email_domains' in payload:
+        raw_domains = (payload.get('allowed_email_domains') or '').strip()
+        if raw_domains:
+            for d in [p.strip() for p in raw_domains.split(',') if p.strip()]:
+                if ' ' in d or '.' not in d:
+                    field_errors['allowed_email_domains'] = 'Domains must be comma-separated hostnames (e.g. example.com, corp.example.com).'
+                    break
+
+    # Validate required fields per provider when SSO is enabled
+    if sso_enabled:
+        # Compute post-update credential values
+        google_client_id = (payload.get('google_client_id') or cfg.google_client_id or '').strip()
+        google_client_secret = (payload.get('google_client_secret') or cfg.google_client_secret or '').strip()
+        google_discovery_url = (payload.get('google_discovery_url') or cfg.google_discovery_url or settings.SSO_GOOGLE_DISCOVERY_URL).strip()
+
+        microsoft_tenant_id = (payload.get('microsoft_tenant_id') or cfg.microsoft_tenant_id or settings.SSO_MICROSOFT_TENANT_ID).strip()
+        microsoft_client_id = (payload.get('microsoft_client_id') or cfg.microsoft_client_id or '').strip()
+        microsoft_client_secret = (payload.get('microsoft_client_secret') or cfg.microsoft_client_secret or '').strip()
+        microsoft_discovery_url = (payload.get('microsoft_discovery_url') or cfg.microsoft_discovery_url or settings.SSO_MICROSOFT_DISCOVERY_URL).strip()
+
+        if 'google' in providers:
+            if not google_client_id or not google_client_secret or not google_discovery_url:
+                field_errors['google'] = 'Google client ID, secret, and discovery URL are required when Google SSO is enabled.'
+
+        if 'microsoft' in providers:
+            if not microsoft_tenant_id or not microsoft_client_id or not microsoft_client_secret or not microsoft_discovery_url:
+                field_errors['microsoft'] = 'Microsoft tenant ID, client ID, secret, and discovery URL are required when Microsoft SSO is enabled.'
+
+    if field_errors:
+        return _error_response('Validation failed for SSO configuration.', field_errors=field_errors, status_code=400)
+
+    # Persist updates (only fields present in payload are applied)
+    updated_cfg = update_sso_config_from_payload(
+        {
+            **payload,
+            'enabled_providers': providers,
+        },
+        updated_by_user_id=get_current_user().id if get_current_user() else None,
+    )
+
+    # Re-register providers so new config is active immediately
+    _register_sso_providers()
+
+    # Return fresh effective settings
+    effective = get_effective_sso_settings()
+    return _success_response(
+        'SSO configuration updated successfully.',
+        data={
+            'sso_enabled': effective.sso_enabled,
+            'enabled_providers': effective.enabled_providers,
+            'allow_local_login': effective.allow_local_login,
+            'allow_sso_signup': effective.allow_sso_signup,
+            'allowed_email_domains': updated_cfg.allowed_email_domains or '',
+        },
+    )
+
+
+@app.route('/api/auth/config', methods=['GET'])
+def auth_config() -> Response:
+    """Public (non-authenticated) auth configuration for the login page.
+
+    Exposes only non-sensitive information used to show/hide SSO buttons.
+    """
+    effective = get_effective_sso_settings()
+    return jsonify(
+        {
+            'success': True,
+            'sso_enabled': effective.sso_enabled,
+            'enabled_providers': effective.enabled_providers,
+            'login_sso_caption': effective.login_sso_caption,
+        }
+    )
+
 
 @app.route('/api/forgot-password', methods=['POST'])
+
 def forgot_password():
     """Handle password reset requests.
 
@@ -1293,8 +2433,14 @@ def handle_history(task_id: str):
     if not user_id:
         return jsonify({'success': False, 'error': 'User not authenticated'}), 401
 
-    # Query event from database - ensure it belongs to current user
-    event = Event.query.filter_by(task_id=task_id, user_id=user_id).first()
+    # Query event from database - ensure it belongs to current user and tenant
+    tenant_id = session.get('tenant_id')
+
+    query = Event.query.filter_by(task_id=task_id, user_id=user_id)
+    if tenant_id is not None:
+        query = query.filter_by(tenant_id=tenant_id)
+
+    event = query.first()
 
     if not event:
         return jsonify({'success': False, 'error': 'Event not found'}), 404
@@ -1330,8 +2476,14 @@ def get_event(task_id: str):
     if not user_id:
         return jsonify({'success': False, 'error': 'User not authenticated'}), 401
 
-    # Query event from database - ensure it belongs to current user
-    event = Event.query.filter_by(task_id=task_id, user_id=user_id).first()
+    # Query event from database - ensure it belongs to current user and tenant
+    tenant_id = session.get('tenant_id')
+
+    query = Event.query.filter_by(task_id=task_id, user_id=user_id)
+    if tenant_id is not None:
+        query = query.filter_by(tenant_id=tenant_id)
+
+    event = query.first()
 
     if not event:
         return jsonify({'success': False, 'error': 'Event not found'}), 404
@@ -1393,8 +2545,59 @@ def plan_event():
         # Get event details from request
         event_details = request.get_json() or {}
 
+        # Optional model/crew configuration key from the client. We do not
+        # strictly validate it here; unknown values fall back to "basic" in
+        # the crew initializer.
+        model_key = (event_details.get('model_key') or 'basic') if isinstance(event_details, dict) else 'basic'
+        if isinstance(event_details, dict):
+            event_details['model_key'] = model_key
+
         if not event_details:
             raise BadRequest("No event details provided")
+
+        # Enforce simple per-plan monthly quota before starting a new event.
+        user_id = session.get('user_id')
+        if not user_id:
+            return jsonify({
+                'success': False,
+                'error': 'User not authenticated'
+            }), 401
+
+        tenant_id = session.get('tenant_id')
+        tenant = Tenant.query.get(tenant_id) if tenant_id is not None else None
+        plan_name = (tenant.plan if tenant and tenant.plan else 'standard').lower()
+        plan_limits = {
+            'free': 5,
+            'standard': 20,
+            'pro': 100,
+            'enterprise': None,  # treated as unlimited
+        }
+        monthly_event_limit = plan_limits.get(plan_name)
+
+        if monthly_event_limit is not None:
+            try:
+                from_date = utcnow().replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+                base_query = Event.query.filter_by(user_id=user_id)
+                if tenant_id is not None:
+                    base_query = base_query.filter_by(tenant_id=tenant_id)
+                events_this_month = base_query.filter(Event.created_at >= from_date).count()
+            except Exception:
+                events_this_month = 0
+
+            if events_this_month >= monthly_event_limit:
+                # Hard-stop when user has reached their monthly plan quota.
+                return jsonify({
+                    'success': False,
+                    'error': (
+                        f"You have reached your monthly event limit for the {plan_name.title()} plan. "
+                        "Please upgrade your plan or wait until next month to create more events."
+                    ),
+                    'plan': {
+                        'name': plan_name,
+                        'monthly_event_limit': monthly_event_limit,
+                        'events_this_month': events_this_month,
+                    },
+                }), 403
 
         # Normalize and validate date fields (single date or range)
         _normalize_and_validate_event_dates(event_details)
@@ -1403,6 +2606,8 @@ def plan_event():
         validate_event_details(event_details)
 
         # Get user_id from session before starting background thread
+        # (already checked above during quota enforcement, but kept for
+        # backward compatibility with any future refactors.)
         user_id = session.get('user_id')
         if not user_id:
             return jsonify({
@@ -1418,8 +2623,12 @@ def plan_event():
             'status': 'pending',
             'message': 'Task queued',
             'event_details': event_details,
-            'created_at': datetime.now().isoformat(),
-            'messages': []
+'created_at': datetime.now().isoformat(),
+            'messages': [],
+            # Capture tenant_id at request time so that the background
+            # thread can persist history without needing the session
+            # proxy (which is tied to request context).
+            'tenant_id': session.get('tenant_id'),
         }
 
         # Start background thread
@@ -1456,6 +2665,195 @@ def plan_event():
             'success': False,
             'error': 'An unexpected error occurred'
         }), 500
+
+
+def _run_worker_loop() -> None:
+    """Background loop that advances queued Run records.
+
+    For now this is a lightweight orchestrator that supports two modes:
+
+    1. If the Run.input looks like an Event Planner payload (has the
+       expected event_* fields), it will execute the existing
+       Event Planner crew (initialize_crew + run_event_crew) and
+       store the generated markdown plan in Run.output.
+    2. Otherwise it falls back to a simple echo of the input so that
+       non-event workflows still complete without error.
+    """
+
+    def _is_event_planner_input(payload: Any) -> bool:
+        if not isinstance(payload, dict):
+            return False
+        required = {
+            'event_topic',
+            'event_description',
+            'event_city',
+            'tentative_date',
+            'expected_participants',
+            'budget',
+            'venue_type',
+        }
+        return required.issubset(set(payload.keys()))
+
+    with app.app_context():
+        while True:
+            try:
+                pending_runs: List[Run] = (
+                    Run.query
+                    .filter_by(status='queued')
+                    .order_by(Run.created_at.asc())
+                    .limit(10)
+                    .all()
+                )
+
+                if not pending_runs:
+                    time.sleep(RUN_WORKER_POLL_SECONDS)
+                    continue
+
+                for run in pending_runs:
+                    logger.info("Worker: starting run %s (workflow_id=%s)", run.public_id, run.workflow_id)
+                    run.status = 'running'
+                    run.started_at = utcnow()
+                    db.session.add(run)
+
+                    try:
+                        # Branch 1: Event Planner crew execution
+                        if _is_event_planner_input(run.input):
+                            event_details: Dict[str, Any] = dict(run.input or {})
+
+                            # Reuse existing crew configuration, allowing runs to
+                            # optionally specify a model_key / crew mode.
+                            model_key = (event_details.get('model_key') or 'basic')
+                            crew, agents, tasks = initialize_crew(model_key)
+                            markdown_plan = run_event_crew(
+                                crew,
+                                event_details,
+                                output_format='markdown',
+                            )
+
+                            # Load structured venue data from the same JSON file
+                            # used by the existing web flow, if available.
+                            try:
+                                venue_data = load_venue_details('venue_details.json') or {}
+                            except Exception as venue_exc:  # noqa: BLE001
+                                logger.warning(
+                                    "Worker: failed to load venue details for run %s: %s",
+                                    run.public_id,
+                                    venue_exc,
+                                )
+                                venue_data = {}
+
+                            run.output = {
+                                'kind': 'event_planner',
+                                'plan_markdown': markdown_plan,
+                                'event_details': event_details,
+                                'venue_data': venue_data,
+                            }
+
+                            # Optionally persist into the Event history table so that
+                            # /api/history reflects SaaS runs as well. We only do this
+                            # when the run has a created_by user.
+                            if run.created_by is not None:
+                                # Avoid duplicating history entries if the worker
+                                # restarts and reprocesses an already-completed run.
+                                existing_event = Event.query.filter_by(
+                                    task_id=run.public_id,
+                                    user_id=run.created_by,
+                                ).first()
+                                if existing_event is None:
+                                    # Parse dates from event_details, mirroring the
+                                    # logic in save_to_history / _normalize_and_validate_event_dates.
+                                    tentative_date = None
+                                    if event_details.get('tentative_date'):
+                                        try:
+                                            tentative_date = datetime.strptime(
+                                                event_details['tentative_date'], '%Y-%m-%d'
+                                            ).date()
+                                        except ValueError:
+                                            logger.warning(
+                                                "Worker: invalid tentative_date %s for run %s",
+                                                event_details.get('tentative_date'),
+                                                run.public_id,
+                                            )
+
+                                    event_date_mode = event_details.get('event_date_mode')
+                                    start_date = None
+                                    end_date = None
+                                    if event_date_mode == 'range':
+                                        start_raw = event_details.get('event_start_date')
+                                        end_raw = event_details.get('event_end_date')
+                                        if start_raw and end_raw:
+                                            try:
+                                                start_date = datetime.strptime(start_raw, '%Y-%m-%d').date()
+                                                end_date = datetime.strptime(end_raw, '%Y-%m-%d').date()
+                                            except ValueError:
+                                                logger.warning(
+                                                    "Worker: invalid event_start_date/event_end_date for run %s",
+                                                    run.public_id,
+                                                )
+
+                                    event = Event(
+                                        task_id=run.public_id,
+                                        user_id=run.created_by,
+                                        tenant_id=run.tenant_id,
+                                        event_topic=event_details.get('event_topic', ''),
+                                        event_description=event_details.get('event_description'),
+                                        event_city=event_details.get('event_city'),
+                                        tentative_date=tentative_date,
+                                        expected_participants=event_details.get('expected_participants'),
+                                        budget=event_details.get('budget'),
+                                        venue_type=event_details.get('venue_type'),
+                                        event_date_mode=event_date_mode,
+                                        event_start_date=start_date,
+                                        event_end_date=end_date,
+                                        result=markdown_plan,
+                                    )
+                                    # Persist venue_data (if any) alongside the result.
+                                    event.set_venue_data(venue_data or None)
+                                    db.session.add(event)
+
+                            run.status = 'completed'
+                            run.completed_at = utcnow()
+                            logger.info("Worker: completed Event Planner run %s", run.public_id)
+
+                        # Branch 2: generic echo fallback
+                        else:
+                            run.output = {
+                                'echo_input': run.input or {},
+                                'note': 'Run executed by placeholder engine (no domain-specific handler matched).',
+                            }
+                            run.status = 'completed'
+                            run.completed_at = utcnow()
+                            logger.info("Worker: completed generic run %s (echo mode)", run.public_id)
+
+                    except Exception as run_exc:  # noqa: BLE001
+                        logger.error("Worker: execution error for run %s: %s", run.public_id, run_exc, exc_info=True)
+                        run.status = 'failed'
+                        run.error = {
+                            'message': str(run_exc),
+                            'kind': 'execution_error',
+                        }
+                        run.completed_at = utcnow()
+                        db.session.add(run)
+
+                    db.session.add(run)
+
+                db.session.commit()
+            except Exception as exc:  # noqa: BLE001
+                db.session.rollback()
+                logger.error("Worker loop error: %s", exc, exc_info=True)
+                time.sleep(RUN_WORKER_POLL_SECONDS)
+
+
+def _start_run_worker_if_needed() -> None:
+    """Start the background run worker thread once per process."""
+    global _run_worker_started
+    if _run_worker_started:
+        return
+    _run_worker_started = True
+
+    worker_thread = threading.Thread(target=_run_worker_loop, daemon=True)
+    worker_thread.start()
+    logger.info("Background run worker thread started")
 
 
 def _normalize_and_validate_event_dates(event_details: Dict[str, Any]) -> None:
@@ -1699,6 +3097,12 @@ def follow_up(task_id: str):
         if use_mcp:
             scope = _detect_mcp_search_scope(question)
 
+        # Decide answer generation strategy. For now, multi-variant responses
+        # are only generated via the OpenAI follow-up helper; the Perplexity MCP
+        # path continues to return a single factual variant which we wrap into a
+        # one-element variants list for consistent JSON structure.
+        variant_answers: list[VariantAnswer]
+
         if use_mcp and scope:
             # Log that we are using Perplexity MCP for this follow-up
             logger.info("Task %s follow-up using Perplexity MCP with scope '%s'", task_id, scope)
@@ -1714,15 +3118,27 @@ def follow_up(task_id: str):
                     'search_scope': scope,
                     'max_results': 5,
                 }
-                mcp_result = mcp_tool._run(**mcp_input)
-                answer_markdown = mcp_result or ""
+                mcp_result = mcp_tool._run(**mcp_input) or ""
+                # Treat the MCP output as a single "direct" variant so the
+                # frontend can still render it via the same multi-variant UI.
+                variant_answers = [
+                    VariantAnswer(
+                        id="variant_mcp",
+                        label="Option 1 – MCP factual answer",
+                        description=(
+                            "Direct answer based on Perplexity MCP venue/vendor search "
+                            "results."
+                        ),
+                        markdown=str(mcp_result).strip(),
+                    )
+                ]
             except Exception as mcp_exc:  # noqa: BLE001
                 logger.warning(
                     "Perplexity MCP follow-up failed for task %s: %s. Falling back to plan-only answer.",
                     task_id,
                     mcp_exc,
                 )
-                answer_markdown = generate_follow_up_answer(
+                variant_answers = generate_multi_variant_follow_up_answers(
                     event_markdown=markdown_result,
                     venue_data=venue_data,
                     question=question,
@@ -1732,7 +3148,7 @@ def follow_up(task_id: str):
         else:
             # Log that we are using only the stored plan/venue context
             logger.info("Task %s follow-up answering from stored plan context only", task_id)
-            answer_markdown = generate_follow_up_answer(
+            variant_answers = generate_multi_variant_follow_up_answers(
                 event_markdown=markdown_result,
                 venue_data=venue_data,
                 question=question,
@@ -1740,41 +3156,72 @@ def follow_up(task_id: str):
                 event_details=event_details,
             )
 
-        # Convert to HTML blocks and stream via SSE
+        if not variant_answers:
+            raise RuntimeError("Expected at least one follow-up answer variant, got none")
+
+        # Convert each variant to HTML and stream as grouped content via SSE
         from src.utils.markdown_to_html import markdown_to_html
 
-        html_result = markdown_to_html(answer_markdown)
+        variant_payloads = []
+        for answer in variant_answers:
+            html = markdown_to_html(answer.markdown)
+            variant_payloads.append(
+                {
+                    'id': answer.id,
+                    'label': answer.label,
+                    'description': answer.description,
+                    'answer_markdown': answer.markdown,
+                    'answer_html': html,
+                }
+            )
 
+        # Stream a simple grouped HTML view for any open SSE listeners. The
+        # frontend currently fetches JSON for follow-ups, but streaming keeps
+        # CLI and future UIs consistent.
         import re as _re
 
-        pattern = r'(<h[123]>.*?</h[123]>|<p>.*?</p>|<ul>.*?</ul>)'
-        blocks = _re.findall(pattern, html_result, _re.DOTALL)
+        for payload in variant_payloads:
+            header_html = f"<h3>{payload['label']}</h3>"  # safe: generated text
+            add_stream_message(task_id, header_html, 'content')
 
-        if blocks:
-            for block in blocks:
-                if block.strip():
-                    add_stream_message(task_id, block, 'content')
-        else:
-            add_stream_message(task_id, html_result, 'content')
+            html_result = payload['answer_html']
+            pattern = r'(<h[123]>.*?</h[123]>|<p>.*?</p>|<ul>.*?</ul>)'
+            blocks = _re.findall(html_result, pattern, _re.DOTALL)
+
+            if blocks:
+                for block in blocks:
+                    if block.strip():
+                        add_stream_message(task_id, block, 'content')
+            else:
+                add_stream_message(task_id, html_result, 'content')
 
         add_stream_message(task_id, '✅ Follow-up answer completed.', 'status')
 
-        # Append assistant answer to conversation history
-        history_raw.append(
+        # Append assistant answer(s) to conversation history (store markdown)
+        for answer in variant_answers:
+            history_raw.append(
+                {
+                    'role': 'assistant',
+                    'content': answer.markdown,
+                    'timestamp': datetime.now().isoformat(),
+                }
+            )
+
+        # Return the multi-variant payload as JSON so non-SSE clients (and the
+        # frontend) can render the follow-up response directly.
+        primary = variant_payloads[0]
+        return jsonify(
             {
-                'role': 'assistant',
-                'content': answer_markdown,
-                'timestamp': datetime.now().isoformat(),
+                'success': True,
+                # Backwards-compatible top-level fields for existing clients
+                'answer_markdown': primary['answer_markdown'],
+                'answer_html': primary['answer_html'],
+                # New structured variants array for multi-option UIs
+                'variants': variant_payloads,
+                'status': 'completed',
+                'message': 'Follow-up answer completed.',
             }
         )
-
-        # Return the answer payload as JSON so non-SSE clients (and the frontend)
-        # can render the follow-up response directly.
-        return jsonify({
-            'success': True,
-            'answer_markdown': answer_markdown,
-            'answer_html': html_result,
-        })
 
     except Exception as e:  # noqa: BLE001
         logger.error("Follow-up generation failed for task %s: %s", task_id, e, exc_info=True)
@@ -2025,6 +3472,10 @@ def csrf_token_endpoint():
     response.headers['Cache-Control'] = 'no-store'
 
     return response
+
+
+# Start the generic run worker when the module is imported.
+_start_run_worker_if_needed()
 
 
 @app.route('/health', methods=['GET'])

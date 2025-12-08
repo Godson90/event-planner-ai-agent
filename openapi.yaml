@@ -1,0 +1,890 @@
+openapi: 3.0.3
+info:
+  title: CrewAI Workflow API
+  version: 1.0.0
+  description: |
+    API for managing AI crews, workflows, runs, integrations, and authentication.
+
+servers:
+  - url: https://api.example.com/api/v1
+
+security:
+  - bearerAuth: []
+
+tags:
+  - name: Auth
+  - name: Crews
+  - name: Workflows
+  - name: Runs
+  - name: Integrations
+  - name: Hooks
+
+paths:
+  /auth/signup:
+    post:
+      tags: [Auth]
+      summary: Sign up a new user and tenant
+      description: Creates a user and an organization (tenant), then returns auth tokens.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SignupRequest'
+      responses:
+        '201':
+          description: User and tenant created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+
+  /auth/login:
+    post:
+      tags: [Auth]
+      summary: Log in
+      description: Authenticates a user and returns access and refresh tokens.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+      responses:
+        '200':
+          description: Login successful
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+
+  /auth/refresh:
+    post:
+      tags: [Auth]
+      summary: Refresh access token
+      description: Exchanges a refresh token for a new access token.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RefreshTokenRequest'
+      responses:
+        '200':
+          description: Tokens refreshed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+
+  /auth/logout:
+    post:
+      tags: [Auth]
+      summary: Logout
+      description: Invalidates the provided refresh token (and/or server-side sessions).
+      security: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LogoutRequest'
+      responses:
+        '204':
+          description: Logged out successfully
+
+  /auth/me:
+    get:
+      tags: [Auth]
+      summary: Get current user profile
+      description: Returns the user and tenant context for the current access token.
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Current user
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthUserResponse'
+        '401':
+          $ref: '#/components/responses/BadRequest'
+
+  /crews:
+    get:
+      tags: [Crews]
+      summary: List crews
+      parameters:
+        - in: query
+          name: search
+          schema:
+            type: string
+        - in: query
+          name: tag
+          schema:
+            type: string
+        - in: query
+          name: limit
+          schema:
+            type: integer
+            default: 20
+        - in: query
+          name: cursor
+          schema:
+            type: string
+      responses:
+        '200':
+          description: List of crews
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Crew'
+                  next_cursor:
+                    type: string
+                    nullable: true
+    post:
+      tags: [Crews]
+      summary: Create crew
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateCrewRequest'
+      responses:
+        '201':
+          description: Crew created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Crew'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+
+  /crews/{crewId}/agents:
+    put:
+      tags: [Crews]
+      summary: Replace agents for a crew
+      parameters:
+        - in: path
+          name: crewId
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                agents:
+                  type: array
+                  items:
+                    $ref: '#/components/schemas/CrewAgent'
+      responses:
+        '200':
+          description: Updated agent list
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  crew_id:
+                    type: string
+                  agents:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/CrewAgent'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /crews/{crewId}/workflows/{workflowSlug}:
+    put:
+      tags: [Workflows]
+      summary: Create or update workflow draft
+      parameters:
+        - in: path
+          name: crewId
+          required: true
+          schema:
+            type: string
+        - in: path
+          name: workflowSlug
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpsertWorkflowRequest'
+      responses:
+        '200':
+          description: Draft workflow saved
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Workflow'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /workflows/{workflowId}/publish:
+    post:
+      tags: [Workflows]
+      summary: Publish workflow
+      parameters:
+        - in: path
+          name: workflowId
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PublishWorkflowRequest'
+      responses:
+        '200':
+          description: Workflow published
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Workflow'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /workflows/{workflowId}/runs:
+    post:
+      tags: [Runs]
+      summary: Start a run for a workflow
+      parameters:
+        - in: path
+          name: workflowId
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateRunRequest'
+      responses:
+        '202':
+          description: Run accepted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Run'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /runs/{runId}:
+    get:
+      tags: [Runs]
+      summary: Get run status and summary
+      parameters:
+        - in: path
+          name: runId
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Run details
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Run'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /runs/{runId}/cancel:
+    post:
+      tags: [Runs]
+      summary: Cancel a run
+      parameters:
+        - in: path
+          name: runId
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Run cancellation requested
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Run'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /integrations:
+    get:
+      tags: [Integrations]
+      summary: List integrations
+      parameters:
+        - in: query
+          name: type
+          schema:
+            type: string
+      responses:
+        '200':
+          description: List of integrations
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Integration'
+    post:
+      tags: [Integrations]
+      summary: Create integration
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateIntegrationRequest'
+      responses:
+        '201':
+          description: Integration created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Integration'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+
+  /hooks/{publicKey}:
+    post:
+      tags: [Hooks]
+      summary: Trigger workflow via public hook
+      parameters:
+        - in: path
+          name: publicKey
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/HookTriggerRequest'
+      responses:
+        '202':
+          description: Trigger accepted and run created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Run'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+
+  responses:
+    BadRequest:
+      description: Bad request
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    NotFound:
+      description: Resource not found
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+
+  schemas:
+    SignupRequest:
+      type: object
+      required: [email, password, name, organization_name]
+      properties:
+        email:
+          type: string
+          format: email
+        password:
+          type: string
+          format: password
+        name:
+          type: string
+        organization_name:
+          type: string
+        invite_code:
+          type: string
+          nullable: true
+
+    LoginRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email:
+          type: string
+          format: email
+        password:
+          type: string
+          format: password
+
+    RefreshTokenRequest:
+      type: object
+      required: [refresh_token]
+      properties:
+        refresh_token:
+          type: string
+
+    LogoutRequest:
+      type: object
+      properties:
+        refresh_token:
+          type: string
+      additionalProperties: false
+
+    AuthResponse:
+      type: object
+      required: [access_token, token_type, expires_in, refresh_token, user, tenant]
+      properties:
+        access_token:
+          type: string
+        token_type:
+          type: string
+          example: Bearer
+        expires_in:
+          type: integer
+          example: 3600
+        refresh_token:
+          type: string
+        user:
+          $ref: '#/components/schemas/User'
+        tenant:
+          $ref: '#/components/schemas/Tenant'
+
+    AuthUserResponse:
+      type: object
+      required: [user, tenant]
+      properties:
+        user:
+          $ref: '#/components/schemas/User'
+        tenant:
+          $ref: '#/components/schemas/Tenant'
+        roles:
+          type: array
+          items:
+            type: string
+
+    User:
+      type: object
+      required: [id, email, name, status, created_at]
+      properties:
+        id:
+          type: string
+        email:
+          type: string
+          format: email
+        name:
+          type: string
+        status:
+          type: string
+          enum: [active, invited, disabled]
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+          nullable: true
+
+    Tenant:
+      type: object
+      required: [id, name, plan, status, created_at]
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        plan:
+          type: string
+          enum: [free, pro, enterprise]
+        status:
+          type: string
+          enum: [active, suspended]
+        settings:
+          type: object
+          additionalProperties: true
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+          nullable: true
+
+    Crew:
+      type: object
+      required: [id, tenant_id, name]
+      properties:
+        id:
+          type: string
+        tenant_id:
+          type: string
+        name:
+          type: string
+        description:
+          type: string
+          nullable: true
+        tags:
+          type: array
+          items:
+            type: string
+        default_model:
+          type: string
+        visibility:
+          type: string
+          enum: [private, public, link_only]
+        settings:
+          type: object
+          additionalProperties: true
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    CreateCrewRequest:
+      type: object
+      required: [name]
+      properties:
+        name:
+          type: string
+        description:
+          type: string
+        tags:
+          type: array
+          items:
+            type: string
+        default_model:
+          type: string
+        visibility:
+          type: string
+          enum: [private, public, link_only]
+          default: private
+        settings:
+          type: object
+          additionalProperties: true
+
+    CrewAgent:
+      type: object
+      required: [id, name, role, system_prompt]
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        role:
+          type: string
+        system_prompt:
+          type: string
+        model:
+          type: string
+        temperature:
+          type: number
+          format: float
+        tools:
+          type: array
+          items:
+            type: string
+        config:
+          type: object
+          additionalProperties: true
+
+    WorkflowNode:
+      type: object
+      required: [id, type, label]
+      properties:
+        id:
+          type: string
+        type:
+          type: string
+          enum: [input, agent, tool, decision]
+        label:
+          type: string
+        agent_id:
+          type: string
+          nullable: true
+        config:
+          type: object
+          additionalProperties: true
+
+    WorkflowEdge:
+      type: object
+      required: [from, to]
+      properties:
+        from:
+          type: string
+        to:
+          type: string
+        condition:
+          type: string
+          nullable: true
+
+    Workflow:
+      type: object
+      required: [id, tenant_id, crew_id, name, status]
+      properties:
+        id:
+          type: string
+        tenant_id:
+          type: string
+        crew_id:
+          type: string
+        name:
+          type: string
+        slug:
+          type: string
+        description:
+          type: string
+          nullable: true
+        status:
+          type: string
+          enum: [draft, published, archived]
+        version:
+          type: integer
+        nodes:
+          type: array
+          items:
+            $ref: '#/components/schemas/WorkflowNode'
+        edges:
+          type: array
+          items:
+            $ref: '#/components/schemas/WorkflowEdge'
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    UpsertWorkflowRequest:
+      type: object
+      required: [name, nodes, edges]
+      properties:
+        name:
+          type: string
+        description:
+          type: string
+        version_label:
+          type: string
+        nodes:
+          type: array
+          items:
+            $ref: '#/components/schemas/WorkflowNode'
+        edges:
+          type: array
+          items:
+            $ref: '#/components/schemas/WorkflowEdge'
+
+    PublishWorkflowRequest:
+      type: object
+      properties:
+        version_label:
+          type: string
+        notes:
+          type: string
+
+    Run:
+      type: object
+      required: [id, workflow_id, tenant_id, status, created_at]
+      properties:
+        id:
+          type: string
+        workflow_id:
+          type: string
+        tenant_id:
+          type: string
+        status:
+          type: string
+          enum: [queued, running, completed, failed, cancelled, timed_out]
+        input:
+          type: object
+          additionalProperties: true
+        output:
+          type: object
+          additionalProperties: true
+          nullable: true
+        error:
+          type: object
+          additionalProperties: true
+          nullable: true
+        steps:
+          type: array
+          items:
+            $ref: '#/components/schemas/RunStep'
+        metadata:
+          type: object
+          additionalProperties: true
+        created_at:
+          type: string
+          format: date-time
+        started_at:
+          type: string
+          format: date-time
+          nullable: true
+        completed_at:
+          type: string
+          format: date-time
+          nullable: true
+
+    RunStep:
+      type: object
+      required: [id, node_id, type, status]
+      properties:
+        id:
+          type: string
+        node_id:
+          type: string
+        type:
+          type: string
+          enum: [input, agent, tool, decision]
+        status:
+          type: string
+          enum: [queued, running, completed, failed, skipped]
+        input:
+          type: object
+          additionalProperties: true
+        output:
+          type: object
+          additionalProperties: true
+          nullable: true
+        error:
+          type: object
+          additionalProperties: true
+          nullable: true
+        attempt:
+          type: integer
+        started_at:
+          type: string
+          format: date-time
+          nullable: true
+        completed_at:
+          type: string
+          format: date-time
+          nullable: true
+
+    CreateRunRequest:
+      type: object
+      required: [input]
+      properties:
+        input:
+          type: object
+          additionalProperties: true
+        run_options:
+          type: object
+          properties:
+            priority:
+              type: string
+              enum: [low, normal, high]
+              default: normal
+            timeout_seconds:
+              type: integer
+            webhook_url:
+              type: string
+              format: uri
+            idempotency_key:
+              type: string
+        metadata:
+          type: object
+          additionalProperties: true
+
+    Integration:
+      type: object
+      required: [id, tenant_id, type, name, status]
+      properties:
+        id:
+          type: string
+        tenant_id:
+          type: string
+        type:
+          type: string
+        name:
+          type: string
+        config:
+          type: object
+          additionalProperties: true
+        status:
+          type: string
+          enum: [active, inactive, error]
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    CreateIntegrationRequest:
+      type: object
+      required: [type, name, config]
+      properties:
+        type:
+          type: string
+        name:
+          type: string
+        config:
+          type: object
+          additionalProperties: true
+        auth:
+          type: object
+          additionalProperties: true
+
+    HookTriggerRequest:
+      type: object
+      required: [workflow_slug, input]
+      properties:
+        workflow_slug:
+          type: string
+        input:
+          type: object
+          additionalProperties: true
+        metadata:
+          type: object
+          additionalProperties: true
+
+    ErrorResponse:
+      type: object
+      required: [message]
+      properties:
+        message:
+          type: string
+        code:
+          type: string
+        details:
+          type: object
+          additionalProperties: true

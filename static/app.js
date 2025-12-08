@@ -23,7 +23,8 @@ let state = {
     currentStep: ConversationSteps.WELCOME,
     eventData: {},
     taskId: null,
-    statusCheckInterval: null
+    statusCheckInterval: null,
+    modelKey: 'basic',
 };
 
 // ===== DOM Elements =====
@@ -32,6 +33,7 @@ const chatInput = document.getElementById('chat-input');
 const sendBtn = document.getElementById('send-btn');
 const newChatBtn = document.getElementById('new-chat-btn');
 const logoutBtn = document.getElementById('logout-btn');
+const settingsBtn = document.getElementById('settings-btn');
 const historyList = document.getElementById('history-list');
 const historyEmpty = document.getElementById('history-empty');
 const mobileMenuToggle = document.getElementById('mobile-menu-toggle');
@@ -41,11 +43,27 @@ const sidebar = document.getElementById('sidebar');
 document.addEventListener('DOMContentLoaded', () => {
     initializeChat();
     setupEventListeners();
+    initModelSelector();
     loadHistory();
+    loadProfile();
 });
 
 function initializeChat() {
     startConversation();
+}
+
+function initModelSelector() {
+    const modelSelect = document.getElementById('model-select');
+    if (!modelSelect) return;
+
+    // Initialize from current value
+    const initial = modelSelect.value || 'basic';
+    state.modelKey = initial;
+
+    modelSelect.addEventListener('change', () => {
+        const value = modelSelect.value || 'basic';
+        state.modelKey = value;
+    });
 }
 
 function setupEventListeners() {
@@ -71,6 +89,12 @@ function setupEventListeners() {
 
     // Logout button
     logoutBtn.addEventListener('click', handleLogout);
+
+    if (settingsBtn) {
+        settingsBtn.addEventListener('click', () => {
+            window.location.href = '/settings';
+        });
+    }
 
     // Mobile menu toggle
     mobileMenuToggle.addEventListener('click', toggleMobileMenu);
@@ -105,7 +129,8 @@ function closeMobileMenu() {
 
 function autoResizeTextarea() {
     chatInput.style.height = 'auto';
-    chatInput.style.height = Math.min(chatInput.scrollHeight, 200) + 'px';
+    // Keep the input comfortable but let it grow before scrolling.
+    chatInput.style.height = Math.min(chatInput.scrollHeight, 220) + 'px';
 }
 
 // ===== Conversation Flow =====
@@ -131,11 +156,11 @@ function handleSend() {
 async function processUserInput(input) {
     showTypingIndicator();
 
-    await delay(800); // Simulate AI thinking
+    try {
+        await delay(800); // Simulate AI thinking
+        removeTypingIndicator();
 
-    removeTypingIndicator();
-
-    switch (state.currentStep) {
+        switch (state.currentStep) {
         case ConversationSteps.EVENT_TOPIC:
             state.eventData.event_topic = input;
             state.currentStep = ConversationSteps.EVENT_DESCRIPTION;
@@ -248,23 +273,63 @@ async function processUserInput(input) {
                     return;
                 }
 
-                const answerHtml = data.answer_html || '';
-                const answerMarkdown = data.answer_markdown || '';
+                const variants = Array.isArray(data.variants) ? data.variants : null;
 
-                if (answerHtml) {
-                    // Render HTML answer directly
-                    addAIMessage('', answerHtml);
-                } else if (answerMarkdown) {
-                    // Fallback: render markdown
-                    addAIMessage(answerMarkdown);
+                if (variants && variants.length > 0) {
+                    // Render three ChatGPT-style options when the backend provides variants.
+                    const groupHtmlParts = [];
+                    groupHtmlParts.push('<div class="multi-variant-group">');
+                    variants.forEach((variant) => {
+                        const label = variant.label || variant.id || '';
+                        const description = variant.description || '';
+                        const vHtml = variant.answer_html || '';
+                        const header = `
+                            <div class="variant-header">
+                                <div class="variant-label">${escapeHtml(label)}</div>
+                                ${description ? `<div class="variant-description">${escapeHtml(description)}</div>` : ''}
+                            </div>
+                        `;
+                        const body = vHtml || formatMarkdown(variant.answer_markdown || '');
+                        groupHtmlParts.push(`
+                            <div class="variant-card">
+                                ${header}
+                                <div class="variant-body">${body}</div>
+                            </div>
+                        `);
+                    });
+                    groupHtmlParts.push('</div>');
+
+                    addAIMessage('', groupHtmlParts.join(''));
                 } else {
-                    addAIMessage('⚠️ Received an empty follow-up answer from the server.');
+                    // Backwards-compatible single-answer behaviour.
+                    const answerHtml = data.answer_html || '';
+                    const answerMarkdown = data.answer_markdown || '';
+
+                    if (answerHtml) {
+                        addAIMessage('', answerHtml);
+                    } else if (answerMarkdown) {
+                        addAIMessage(answerMarkdown);
+                    } else {
+                        addAIMessage('⚠️ Received an empty follow-up answer from the server.');
+                    }
                 }
+
+                // Emit an explicit completion status line so tests can detect
+                // that the follow-up pipeline has finished.
+                const completionMessage = (data.message && String(data.message)) || 'Follow-up answer completed.';
+                addAIMessage(completionMessage);
             } catch (err) {
                 removeTypingIndicator();
                 addAIMessage(`❌ Sorry, I couldn't process that follow-up: ${err.message}`);
             }
             break;
+    }
+    } catch (err) {
+        // Ensure the typing indicator is cleared and surface a helpful
+        // error message instead of failing silently.
+        removeTypingIndicator();
+        console.error('Error in processUserInput:', err);
+        addAIMessage(`⚠️ Sorry, something went wrong while processing that step: ${err && err.message ? err.message : err}`);
     }
 }
 
@@ -364,19 +429,33 @@ async function confirmAndPlan() {
 
     try {
         // Submit event for planning
+        const payload = {
+            ...state.eventData,
+            model_key: state.modelKey || 'basic',
+        };
+
         const response = await fetch('/api/plan-event', {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json'
             },
-            body: JSON.stringify(state.eventData)
+            body: JSON.stringify(payload)
         });
 
-        if (!response.ok) {
-            throw new Error('Failed to start event planning');
+        let data = null;
+        try {
+            data = await response.json();
+        } catch (_) {
+            // ignore JSON parse errors, will fall back to generic message
         }
 
-        const data = await response.json();
+        if (!response.ok || !data || !data.success) {
+            const message = (data && data.error) || 'Failed to start event planning.';
+            addAIMessage(`❌ ${message}`);
+            state.currentStep = ConversationSteps.CONFIRMATION;
+            return;
+        }
+
         state.taskId = data.task_id;
 
         // Start streaming updates
@@ -641,7 +720,8 @@ function showDownloadOptions() {
 function formatMarkdown(text) {
     if (!text) return '';
 
-    // Escape HTML first to prevent injection
+    // Escape HTML first to prevent injection. Callers that pass in HTML should
+    // skip this helper and assign innerHTML directly.
     let formatted = escapeHtml(text);
 
     // Headers (must be at start of line)
@@ -751,6 +831,78 @@ function scrollToBottom() {
 }
 
 // ===== History Management =====
+async function loadProfile() {
+    if (!settingsBtn) return;
+
+    try {
+        const response = await fetch('/api/profile');
+        if (!response.ok) {
+            settingsBtn.style.display = 'none';
+            return;
+        }
+        const data = await response.json().catch(() => null);
+        if (!data || !data.success || !data.data || !data.data.user) {
+            settingsBtn.style.display = 'none';
+            return;
+        }
+        const user = data.data.user;
+        const tenant = data.data.tenant || {};
+        const usage = data.data.usage || {};
+        const plan = tenant.plan || {};
+
+        // Admin-only settings button
+        if (user.is_admin) {
+            settingsBtn.style.display = 'flex';
+        } else {
+            settingsBtn.style.display = 'none';
+        }
+
+        // Top-right profile button (initials + click to /profile)
+        const profileBtn = document.getElementById('top-profile-btn');
+        const initialsSpan = document.getElementById('top-profile-initials');
+        if (profileBtn && initialsSpan) {
+            const base = (user.username || user.email || '?').trim();
+            const initial = base ? base[0].toUpperCase() : 'U';
+            initialsSpan.textContent = initial;
+            profileBtn.addEventListener('click', () => {
+                window.location.href = '/profile';
+            });
+        }
+
+        // Tenant/plan + simple usage indicator (ChatGPT-style plan pill text)
+        const usageDiv = document.getElementById('top-usage');
+        if (usageDiv) {
+            const planLabel = plan.label ? String(plan.label) : 'Standard';
+            const monthCount = typeof usage.events_this_month === 'number' ? usage.events_this_month : 0;
+            const limit = typeof plan.monthly_event_limit === 'number' ? plan.monthly_event_limit : null;
+            let planText;
+            if (limit != null) {
+                planText = `${planLabel} · ${monthCount} of ${limit} events this month`;
+            } else {
+                planText = `${planLabel} · ${monthCount} events this month`;
+            }
+            usageDiv.textContent = planText;
+        }
+
+        // Show upgrade button for non-enterprise plans
+        const upgradeBtn = document.getElementById('top-upgrade-btn');
+        if (upgradeBtn) {
+            const planName = plan.name ? String(plan.name).toLowerCase() : 'standard';
+            if (planName !== 'enterprise') {
+                upgradeBtn.style.display = 'inline-flex';
+                upgradeBtn.addEventListener('click', () => {
+                    window.location.href = '/billing';
+                });
+            } else {
+                upgradeBtn.style.display = 'none';
+            }
+        }
+    } catch (err) {
+        console.error('Failed to load profile:', err);
+        settingsBtn.style.display = 'none';
+    }
+}
+
 function loadHistory() {
     fetch('/api/history')
         .then(res => res.json())
