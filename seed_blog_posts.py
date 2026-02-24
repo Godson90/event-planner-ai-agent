@@ -1,4 +1,4 @@
-"""Seed initial blog posts for the Event Planner AI blog.
+"""Seed initial blog posts for the Planora AI blog.
 
 Usage (from project root):
 
@@ -38,7 +38,7 @@ def seed() -> None:
     posts = [
         upsert_post(
             slug="getting-started-with-event-planner-ai",
-            title="Getting Started with Event Planner AI",
+            title="Getting Started with Planora AI",
             summary=(
                 "How to brief the AI so your first event plan is actually useful—"
                 "and not just generic marketing fluff."
@@ -47,7 +47,7 @@ def seed() -> None:
 ## Why the brief matters
 
 The quality of your event plan depends heavily on the quality of your brief. 
-A strong brief tells Event Planner AI exactly what kind of experience you want to create.
+A strong brief tells Planora AI exactly what kind of experience you want to create.
 
 Start with:
 
@@ -65,7 +65,7 @@ When you start a new event, you can paste something like:
 > with a budget of [budget]. Our primary goal is [goal]. Our audience is [who they are] 
 > and they care most about [what matters].
 
-Then let Event Planner AI ask follow-up questions. Treat it like a strategist in the room, 
+Then let Planora AI ask follow-up questions. Treat it like a strategist in the room, 
 not a form you have to complete perfectly on the first try.
 
 ## What you’ll get back

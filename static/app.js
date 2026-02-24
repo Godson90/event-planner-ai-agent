@@ -1,5 +1,5 @@
 /**
- * Event Planner AI - ChatGPT-Style Frontend
+ * Planora AI - ChatGPT-Style Frontend
  * Conversational interface for event planning
  */
 
@@ -25,6 +25,7 @@ let state = {
     taskId: null,
     statusCheckInterval: null,
     modelKey: 'basic',
+    csrfToken: null,
 };
 
 // ===== DOM Elements =====
@@ -136,7 +137,7 @@ function autoResizeTextarea() {
 // ===== Conversation Flow =====
 function startConversation() {
     state.currentStep = ConversationSteps.EVENT_TOPIC;
-    addAIMessage("Hi! I'm your Event Planner AI assistant. I'll help you plan your perfect event. Let's get started!\n\nWhat's your event topic or name?");
+    addAIMessage("Hi! I'm your Planora AI assistant. I'll help you plan your perfect event. Let's get started!\n\nWhat's your event topic or name?");
 }
 
 function handleSend() {
@@ -258,9 +259,10 @@ async function processUserInput(input) {
             // streaming during the initial planning run only.
             try {
                 showTypingIndicator();
+                const headers = await getJsonHeaders();
                 const response = await fetch(`/api/follow-up/${state.taskId}`, {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
+                    headers,
                     body: JSON.stringify({ question: input })
                 });
 
@@ -433,12 +435,11 @@ async function confirmAndPlan() {
             ...state.eventData,
             model_key: state.modelKey || 'basic',
         };
+        const headers = await getJsonHeaders();
 
         const response = await fetch('/api/plan-event', {
             method: 'POST',
-            headers: {
-                'Content-Type': 'application/json'
-            },
+            headers,
             body: JSON.stringify(payload)
         });
 
@@ -927,7 +928,7 @@ function loadHistory() {
         .catch(err => console.error('Failed to load history:', err));
 }
 
-function deleteHistory(event, taskId) {
+async function deleteHistory(event, taskId) {
     // Prevent triggering loadHistoryEvent
     event.stopPropagation();
 
@@ -935,22 +936,23 @@ function deleteHistory(event, taskId) {
         return;
     }
 
-    fetch(`/api/history/${taskId}`, {
-        method: 'DELETE'
-    })
-    .then(res => res.json())
-    .then(data => {
+    try {
+        const headers = await getJsonHeaders();
+        const response = await fetch(`/api/history/${taskId}`, {
+            method: 'DELETE',
+            headers,
+        });
+        const data = await response.json();
         if (data.success) {
             // Reload history list
             loadHistory();
         } else {
             alert('Failed to delete history: ' + (data.error || 'Unknown error'));
         }
-    })
-    .catch(err => {
+    } catch (err) {
         console.error('Delete failed:', err);
         alert('Failed to delete history');
-    });
+    }
 }
 
 function formatDate(dateString) {
@@ -1036,12 +1038,16 @@ function handleDownload(format, taskId = null) {
 
 // ===== Utility Functions =====
 function resetConversation() {
+    const preservedModelKey = state.modelKey || 'basic';
+    const preservedCsrfToken = state.csrfToken || null;
     chatMessages.innerHTML = '';
     state = {
         currentStep: ConversationSteps.WELCOME,
         eventData: {},
         taskId: null,
-        statusCheckInterval: null
+        statusCheckInterval: null,
+        modelKey: preservedModelKey,
+        csrfToken: preservedCsrfToken,
     };
     if (state.statusCheckInterval) {
         clearInterval(state.statusCheckInterval);
@@ -1052,11 +1058,10 @@ function resetConversation() {
 async function handleLogout() {
     if (confirm('Are you sure you want to logout?')) {
         try {
+            const headers = await getJsonHeaders();
             const response = await fetch('/api/logout', {
                 method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json'
-                }
+                headers,
             });
 
             if (response.ok) {
@@ -1087,4 +1092,29 @@ function escapeHtml(text) {
 
 function delay(ms) {
     return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+async function getCsrfToken() {
+    if (state.csrfToken) {
+        return state.csrfToken;
+    }
+    const response = await fetch('/api/csrf-token');
+    if (!response.ok) {
+        return null;
+    }
+    const headerToken = response.headers.get('X-CSRF-Token');
+    const data = await response.json().catch(() => null);
+    state.csrfToken = headerToken || (data && data.csrf_token) || null;
+    return state.csrfToken;
+}
+
+async function getJsonHeaders() {
+    const headers = {
+        'Content-Type': 'application/json',
+    };
+    const csrfToken = await getCsrfToken();
+    if (csrfToken) {
+        headers['X-CSRF-Token'] = csrfToken;
+    }
+    return headers;
 }

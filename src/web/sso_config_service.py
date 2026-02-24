@@ -9,6 +9,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
+from sqlalchemy import inspect
+
 from config.settings import settings
 from models import SsoConfig, db
 
@@ -83,7 +85,13 @@ def get_sso_config() -> SsoConfig:
     global _cached_config
 
     if _cached_config is not None:
-        return _cached_config
+        try:
+            state = inspect(_cached_config)
+            if not state.detached and _cached_config.id is not None:
+                return _cached_config
+        except Exception:
+            pass
+        _cached_config = None
 
     config = SsoConfig.query.first()
     if config is None:

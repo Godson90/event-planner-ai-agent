@@ -1,942 +1,138 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Event Planner AI – Plan Professional Events in Minutes</title>
-    <meta name="description" content="Event Planner AI is your AI co-planner for corporate events, offsites, and conferences. Turn a simple brief into a complete plan—venues, logistics, and marketing—in minutes.">
-    <link rel="icon" type="image/svg+xml" href="/static/event_ai_transparent.svg">
-    <style>
-        *, *::before, *::after {
-            box-sizing: border-box;
-            margin: 0;
-            padding: 0;
-        }
-
-        :root {
-            --bg: #040718;
-            --bg-soft: #070d24;
-            --accent: #1ED6C1;
-            --accent-soft: rgba(30, 214, 193, 0.1);
-            --primary: #E5ECFF;
-            --primary-strong: #ffffff;
-            --muted: #9CA3AF;
-            --border-subtle: rgba(148, 163, 184, 0.28);
-            --cta: #4F46E5;
-            --cta-hover: #4338CA;
-            --danger: #EF4444;
-        }
-
-        body {
-            font-family: -apple-system, BlinkMacSystemFont, system-ui, -system-ui, "Segoe UI", Roboto, sans-serif;
-            background: radial-gradient(circle at top, #111827 0, #020617 45%, #000 100%);
-            color: var(--primary);
-            min-height: 100vh;
-            display: flex;
-            flex-direction: column;
-        }
-
-        /* Floating celebration icons background */
-        .page-shell {
-            position: relative;
-            min-height: 100vh;
-            overflow: hidden;
-            isolation: isolate;
-        }
-
-        .floating-icons {
-            position: fixed;
-            inset: 0;
-            pointer-events: none;
-            z-index: -1;
-            opacity: 0.23;
-        }
-
-        .floating-icon {
-            position: absolute;
-            font-size: 32px;
-            filter: drop-shadow(0 10px 25px rgba(15, 23, 42, 0.6));
-            animation: floatUp 18s linear infinite;
-        }
-
-        .floating-icon:nth-child(1) { left: 8%; bottom: -10%; animation-duration: 20s; }
-        .floating-icon:nth-child(2) { left: 22%; bottom: -14%; animation-duration: 24s; animation-delay: -4s; }
-        .floating-icon:nth-child(3) { left: 40%; bottom: -18%; animation-duration: 19s; animation-delay: -8s; }
-        .floating-icon:nth-child(4) { left: 64%; bottom: -16%; animation-duration: 23s; animation-delay: -2s; }
-        .floating-icon:nth-child(5) { left: 82%; bottom: -12%; animation-duration: 21s; animation-delay: -6s; }
-
-        @keyframes floatUp {
-            0% { transform: translate3d(0, 0, 0) rotate(0deg); opacity: 0; }
-            8% { opacity: 1; }
-            50% { transform: translate3d(10px, -50vh, 0) rotate(12deg); }
-            100% { transform: translate3d(-12px, -110vh, 0) rotate(-18deg); opacity: 0; }
-        }
-
-        .floating-icon span {
-            display: inline-block;
-            transform: translateY(0);
-        }
-
-        header {
-            position: sticky;
-            top: 0;
-            z-index: 10;
-            backdrop-filter: blur(18px);
-            background: linear-gradient(to bottom, rgba(15, 23, 42, 0.92), rgba(15, 23, 42, 0.75), transparent);
-            border-bottom: 1px solid rgba(148, 163, 184, 0.25);
-        }
-
-        .nav-inner {
-            max-width: 1120px;
-            margin: 0 auto;
-            padding: 14px 20px;
-            display: flex;
-            align-items: center;
-            justify-content: space-between;
-            gap: 16px;
-        }
-
-        .brand {
-            display: inline-flex;
-            align-items: center;
-            gap: 10px;
-        }
-
-        .brand-logo {
-            width: 160px;
-            height: 160px;
-            display: inline-flex;
-            align-items: center;
-            justify-content: center;
-        }
-
-        .brand-logo img {
-            width: 100%;
-            height: 100%;
-            display: block;
-            filter: drop-shadow(0 0 10px rgba(15, 23, 42, 0.95));
-        }
-
-        .brand-text {
-            display: flex;
-            flex-direction: column;
-        }
-
-        .brand-text strong {
-            font-size: 0.98rem;
-            color: var(--primary-strong);
-            letter-spacing: 0.02em;
-        }
-
-        .brand-text span {
-            font-size: 0.7rem;
-            color: var(--muted);
-        }
-
-        nav {
-            display: flex;
-            align-items: center;
-            gap: 20px;
-            font-size: 0.9rem;
-        }
-
-        .nav-links {
-            display: flex;
-            gap: 16px;
-        }
-
-        .nav-links a {
-            color: var(--muted);
-            text-decoration: none;
-            font-size: 0.88rem;
-            padding: 4px 0;
-        }
-
-        .nav-links a:hover {
-            color: var(--primary-strong);
-        }
-
-        .nav-auth {
-            display: flex;
-            align-items: center;
-            gap: 8px;
-        }
-
-        .link-muted {
-            color: var(--muted);
-            text-decoration: none;
-            font-size: 0.88rem;
-        }
-
-        .link-muted:hover {
-            color: var(--primary-strong);
-        }
-
-        .btn-primary {
-            display: inline-flex;
-            align-items: center;
-            justify-content: center;
-            padding: 9px 16px;
-            border-radius: 999px;
-            border: none;
-            background: linear-gradient(135deg, var(--cta) 0%, #6366F1 45%, #0EA5E9 100%);
-            color: #F9FAFB;
-            font-weight: 600;
-            font-size: 0.9rem;
-            text-decoration: none;
-            cursor: pointer;
-            box-shadow: 0 12px 30px rgba(37, 99, 235, 0.5);
-            transition: transform 0.15s ease-out, box-shadow 0.15s ease-out, opacity 0.15s ease-out;
-        }
-
-        .btn-primary:hover {
-            transform: translateY(-1px);
-            opacity: 0.95;
-            box-shadow: 0 18px 40px rgba(37, 99, 235, 0.65);
-        }
-
-        .btn-secondary {
-            display: inline-flex;
-            align-items: center;
-            justify-content: center;
-            padding: 9px 14px;
-            border-radius: 999px;
-            border: 1px solid rgba(148, 163, 184, 0.45);
-            background: rgba(15, 23, 42, 0.6);
-            color: var(--primary);
-            font-size: 0.88rem;
-            text-decoration: none;
-            cursor: pointer;
-            transition: background 0.15s ease-out, border-color 0.15s ease-out, transform 0.15s ease-out;
-        }
-
-        .btn-secondary:hover {
-            background: rgba(15, 23, 42, 0.95);
-            border-color: rgba(148, 163, 184, 0.9);
-            transform: translateY(-1px);
-        }
-
-        main {
-            max-width: 1120px;
-            margin: 0 auto;
-            padding: 28px 20px 40px;
-        }
-
-        .hero {
-            display: flex;
-            justify-content: center;
-            align-items: center;
-            padding: 24px 0 40px;
-            text-align: center;
-        }
-
-        .hero > div {
-            max-width: 640px;
-            margin: 0 auto;
-        }
-
-        .hero-bullets {
-            justify-content: center;
-            text-align: left;
-        }
-
-        .hero-cta-row,
-        .hero-proof {
-            justify-content: center;
-        }
-
-        .hero-kicker {
-            display: inline-flex;
-            align-items: center;
-            gap: 8px;
-            padding: 3px 10px 3px 4px;
-            border-radius: 999px;
-            background: rgba(15, 23, 42, 0.85);
-            border: 1px solid rgba(148, 163, 184, 0.5);
-            font-size: 0.78rem;
-            color: var(--muted);
-            margin-bottom: 14px;
-        }
-
-        .hero-kicker span.badge-dot {
-            width: 18px;
-            height: 18px;
-            border-radius: 999px;
-            background: radial-gradient(circle at 30% 0, #ECFEFF 0, #22C55E 12%, #4ADE80 40%, #115E59 100%);
-            display: inline-flex;
-            align-items: center;
-            justify-content: center;
-            font-size: 0.8rem;
-        }
-
-        .hero-title {
-            font-size: clamp(2.3rem, 4vw, 3.1rem);
-            line-height: 1.05;
-            letter-spacing: -0.035em;
-            font-weight: 700;
-            color: var(--primary-strong);
-            margin-bottom: 18px;
-        }
-
-        .hero-subtitle {
-            font-size: 0.98rem;
-            color: var(--muted);
-            max-width: 34rem;
-            margin-bottom: 22px;
-        }
-
-        .hero-bullets {
-            display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
-            gap: 10px 18px;
-            margin-bottom: 22px;
-            font-size: 0.88rem;
-            color: var(--muted);
-        }
-
-        .hero-bullets span {
-            display: inline-flex;
-            align-items: flex-start;
-            gap: 7px;
-        }
-
-        .hero-bullets span strong {
-            color: var(--primary);
-            font-weight: 500;
-        }
-
-        .hero-cta-row {
-            display: flex;
-            flex-wrap: wrap;
-            align-items: center;
-            gap: 12px;
-            margin-bottom: 10px;
-        }
-
-        .hero-cta-subtext {
-            font-size: 0.8rem;
-            color: var(--muted);
-        }
-
-        .hero-proof {
-            font-size: 0.8rem;
-            color: var(--muted);
-            display: flex;
-            align-items: center;
-            gap: 10px;
-            margin-top: 8px;
-        }
-
-        .hero-proof span.badge {
-            padding: 2px 8px;
-            border-radius: 999px;
-            border: 1px solid rgba(148, 163, 184, 0.6);
-            font-size: 0.75rem;
-            color: var(--primary);
-        }
-
-        .hero-visual {
-            position: relative;
-        }
-
-        .hero-card {
-            position: relative;
-            padding: 18px 16px 16px;
-            border-radius: 20px;
-            background: radial-gradient(circle at top left, rgba(79, 70, 229, 0.38), transparent 55%),
-                        linear-gradient(to bottom right, rgba(15, 23, 42, 0.98), rgba(15, 23, 42, 0.95));
-            border: 1px solid rgba(148, 163, 184, 0.4);
-            box-shadow: 0 28px 90px rgba(15, 23, 42, 0.9);
-        }
-
-        .hero-card-header {
-            display: flex;
-            align-items: center;
-            justify-content: space-between;
-            margin-bottom: 10px;
-        }
-
-        .hero-card-title {
-            font-size: 0.9rem;
-            color: var(--primary-strong);
-        }
-
-        .hero-card-meta {
-            font-size: 0.75rem;
-            color: var(--muted);
-        }
-
-        .hero-card-body {
-            background: rgba(15, 23, 42, 0.88);
-            border-radius: 14px;
-            padding: 10px 12px;
-            border: 1px solid rgba(55, 65, 81, 0.9);
-            font-size: 0.8rem;
-        }
-
-        .hero-card-row {
-            display: flex;
-            justify-content: space-between;
-            margin-bottom: 6px;
-        }
-
-        .hero-card-label {
-            color: var(--muted);
-        }
-
-        .hero-card-value {
-            color: var(--primary-strong);
-        }
-
-        .hero-card-divider {
-            height: 1px;
-            background: linear-gradient(to right, transparent, rgba(55, 65, 81, 0.9), transparent);
-            margin: 8px 0 10px;
-        }
-
-        .hero-card-plan {
-            font-size: 0.78rem;
-            color: var(--muted);
-        }
-
-        .hero-card-plan strong {
-            color: var(--primary);
-        }
-
-        .hero-tag {
-            position: absolute;
-            top: -12px;
-            right: 12px;
-            padding: 4px 10px;
-            border-radius: 999px;
-            background: rgba(34, 197, 94, 0.15);
-            border: 1px solid rgba(34, 197, 94, 0.6);
-            color: #BBF7D0;
-            font-size: 0.72rem;
-        }
-
-        .hero-orbit-card {
-            position: absolute;
-            left: -18px;
-            bottom: -18px;
-            padding: 8px 10px;
-            border-radius: 14px;
-            background: rgba(15, 23, 42, 0.96);
-            border: 1px solid rgba(148, 163, 184, 0.6);
-            font-size: 0.78rem;
-            color: var(--muted);
-            max-width: 210px;
-        }
-
-        .hero-orbit-card strong {
-            color: var(--primary);
-        }
-
-        /* Social proof strip */
-        .logos-strip {
-            border-radius: 16px;
-            border: 1px solid rgba(148, 163, 184, 0.3);
-            background: linear-gradient(to right, rgba(15, 23, 42, 0.9), rgba(15, 23, 42, 0.8));
-            padding: 10px 14px;
-            display: flex;
-            align-items: center;
-            justify-content: space-between;
-            gap: 10px;
-            font-size: 0.8rem;
-            margin-bottom: 26px;
-        }
-
-        .logos-strip-label {
-            color: var(--muted);
-        }
-
-        .logos-strip-logos {
-            display: flex;
-            flex-wrap: wrap;
-            gap: 8px 14px;
-            align-items: center;
-        }
-
-        .logo-pill {
-            padding: 4px 10px;
-            border-radius: 999px;
-            border: 1px solid rgba(148, 163, 184, 0.35);
-            font-size: 0.78rem;
-            color: var(--primary);
-            background: rgba(15, 23, 42, 0.9);
-        }
-
-        /* Sections */
-        section {
-            padding: 22px 0;
-            border-top: 1px solid rgba(31, 41, 55, 0.8);
-        }
-
-        section:first-of-type {
-            border-top: none;
-        }
-
-        .section-header {
-            margin-bottom: 16px;
-        }
-
-        .section-kicker {
-            font-size: 0.78rem;
-            text-transform: uppercase;
-            letter-spacing: 0.18em;
-            color: var(--muted);
-            margin-bottom: 4px;
-        }
-
-        .section-title {
-            font-size: 1.2rem;
-            color: var(--primary-strong);
-            margin-bottom: 6px;
-        }
-
-        .section-subtitle {
-            font-size: 0.9rem;
-            color: var(--muted);
-        }
-
-        .steps-grid {
-            display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
-            gap: 14px 18px;
-            margin-top: 10px;
-        }
-
-        .step-card {
-            border-radius: 14px;
-            border: 1px solid var(--border-subtle);
-            background: radial-gradient(circle at top left, rgba(79, 70, 229, 0.18), transparent 60%),
-                        rgba(15, 23, 42, 0.95);
-            padding: 12px 13px;
-            font-size: 0.86rem;
-        }
-
-        .step-number {
-            display: inline-flex;
-            align-items: center;
-            justify-content: center;
-            width: 22px;
-            height: 22px;
-            border-radius: 999px;
-            background: rgba(79, 70, 229, 0.15);
-            color: #C7D2FE;
-            font-size: 0.8rem;
-            margin-bottom: 6px;
-        }
-
-        .step-title {
-            font-weight: 600;
-            margin-bottom: 4px;
-        }
-
-        .step-body {
-            color: var(--muted);
-        }
-
-        .features-grid {
-            display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
-            gap: 16px 20px;
-            margin-top: 6px;
-        }
-
-        .feature-card {
-            border-radius: 14px;
-            border: 1px solid var(--border-subtle);
-            background: rgba(15, 23, 42, 0.96);
-            padding: 12px 13px;
-            font-size: 0.86rem;
-        }
-
-        .feature-icon {
-            width: 26px;
-            height: 26px;
-            border-radius: 999px;
-            background: var(--accent-soft);
-            display: inline-flex;
-            align-items: center;
-            justify-content: center;
-            margin-bottom: 6px;
-            font-size: 0.9rem;
-        }
-
-        .feature-title {
-            font-weight: 600;
-            margin-bottom: 4px;
-        }
-
-        .feature-body {
-            color: var(--muted);
-            margin-bottom: 6px;
-        }
-
-        .feature-list {
-            list-style: none;
-            padding-left: 0;
-            color: var(--muted);
-        }
-
-        .feature-list li::before {
-            content: "•";
-            margin-right: 6px;
-            color: var(--accent);
-        }
-
-        .benefits-grid {
-            display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
-            gap: 12px 18px;
-            margin-top: 6px;
-        }
-
-        .benefit-card {
-            border-radius: 14px;
-            border: 1px solid rgba(148, 163, 184, 0.35);
-            background: rgba(15, 23, 42, 0.96);
-            padding: 12px 13px;
-            font-size: 0.86rem;
-        }
-
-        .benefit-title {
-            font-weight: 600;
-            margin-bottom: 4px;
-            color: var(--primary-strong);
-        }
-
-        .benefit-body {
-            color: var(--muted);
-        }
-
-        .testimonials-grid {
-            display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
-            gap: 14px 18px;
-            margin-top: 10px;
-        }
-
-        .testimonial-card {
-            border-radius: 14px;
-            border: 1px solid var(--border-subtle);
-            background: rgba(15, 23, 42, 0.97);
-            padding: 12px 13px;
-            font-size: 0.86rem;
-        }
-
-        .testimonial-quote {
-            color: var(--primary);
-            margin-bottom: 8px;
-        }
-
-        .testimonial-meta {
-            font-size: 0.78rem;
-            color: var(--muted);
-        }
-
-        .pricing-grid {
-            display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
-            gap: 14px 18px;
-            margin-top: 10px;
-        }
-
-        .pricing-card {
-            border-radius: 16px;
-            border: 1px solid var(--border-subtle);
-            background: rgba(15, 23, 42, 0.97);
-            padding: 14px 14px 13px;
-            font-size: 0.86rem;
-        }
-
-        .pricing-name {
-            font-weight: 600;
-            color: var(--primary-strong);
-            margin-bottom: 4px;
-        }
-
-        .pricing-tagline {
-            color: var(--muted);
-            margin-bottom: 10px;
-        }
-
-        .pricing-list {
-            list-style: none;
-            padding-left: 0;
-            color: var(--muted);
-            margin-bottom: 10px;
-        }
-
-        .pricing-list li::before {
-            content: "✓";
-            margin-right: 6px;
-            color: var(--accent);
-        }
-
-        .pricing-cta {
-            margin-top: 2px;
-        }
-
-        .cta-band {
-            border-radius: 18px;
-            border: 1px solid rgba(129, 140, 248, 0.75);
-            background: radial-gradient(circle at top left, rgba(79, 70, 229, 0.8), rgba(15, 23, 42, 0.98));
-            padding: 18px 18px 16px;
-            margin-top: 20px;
-            display: flex;
-            flex-wrap: wrap;
-            align-items: center;
-            justify-content: space-between;
-            gap: 12px;
-        }
-
-        .cta-band-title {
-            font-size: 1.1rem;
-            color: #F9FAFB;
-            margin-bottom: 4px;
-        }
-
-        .cta-band-body {
-            font-size: 0.88rem;
-            color: #E5E7EB;
-        }
-
-        .cta-band-actions {
-            display: flex;
-            flex-wrap: wrap;
-            gap: 10px;
-            align-items: center;
-        }
-
-        footer {
-            border-top: 1px solid rgba(31, 41, 55, 0.9);
-            padding: 18px 20px 20px;
-            background: radial-gradient(circle at top, #020617 0, #000 65%);
-            font-size: 0.8rem;
-            color: var(--muted);
-        }
-
-        .footer-inner {
-            max-width: 1120px;
-            margin: 0 auto;
-            display: flex;
-            flex-wrap: wrap;
-            gap: 14px 30px;
-            align-items: flex-start;
-            justify-content: space-between;
-        }
-
-        .footer-links {
-            display: flex;
-            flex-wrap: wrap;
-            gap: 14px 18px;
-        }
-
-        .footer-column {
-            min-width: 120px;
-        }
-
-        .footer-column-title {
-            font-weight: 500;
-            color: var(--primary);
-            margin-bottom: 4px;
-        }
-
-        .footer-column ul {
-            list-style: none;
-            padding-left: 0;
-        }
-
-        .footer-column li + li {
-            margin-top: 2px;
-        }
-
-        .footer-column a {
-            color: var(--muted);
-            text-decoration: none;
-        }
-
-        .footer-column a:hover {
-            color: var(--primary-strong);
-        }
-
-        .footer-auth {
-            display: flex;
-            gap: 12px;
-        }
-
-        .footer-auth a {
-            color: var(--muted);
-            text-decoration: none;
-        }
-
-        .footer-auth a:hover {
-            color: var(--primary-strong);
-        }
-
-        /* Responsive */
-        @media (max-width: 900px) {
-            .hero {
-                grid-template-columns: minmax(0, 1fr);
-                gap: 26px;
-            }
-
-            .hero-visual {
-                order: -1;
-            }
-        }
-
-        @media (max-width: 720px) {
-            header {
-                position: static;
-                background: linear-gradient(to bottom, rgba(15, 23, 42, 1), rgba(15, 23, 42, 0.96));
-            }
-
-            .nav-inner {
-                flex-wrap: wrap;
-                justify-content: space-between;
-            }
-
-            .nav-links {
-                display: none;
-            }
-
-            main {
-                padding-top: 18px;
-            }
-
-            .logos-strip {
-                flex-direction: column;
-                align-items: flex-start;
-            }
-
-            .cta-band {
-                flex-direction: column;
-                align-items: flex-start;
-            }
-        }
-
-        @media (max-width: 480px) {
-            .hero-kicker { font-size: 0.72rem; }
-            .hero-title { font-size: 1.8rem; }
-            .hero-subtitle { font-size: 0.9rem; }
-
-            .floating-icons { opacity: 0.17; }
-            .floating-icon { font-size: 26px; }
-        }
-    </style>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Planora AI - Modern Event Planning for Teams</title>
+  <meta name="description" content="Plan corporate events faster with Planora AI. Turn a simple brief into venue, logistics, and execution-ready plans in minutes.">
+  <link rel="icon" type="image/svg+xml" href="/static/planora-logo.svg">
+  <link rel="stylesheet" href="/static/auth-marketing.css">
 </head>
 <body>
-<div class="page-shell">
-    <div class="floating-icons" aria-hidden="true">
-        <div class="floating-icon"><span>🎉</span></div>
-        <div class="floating-icon"><span>🎈</span></div>
-        <div class="floating-icon"><span>🎤</span></div>
-        <div class="floating-icon"><span>🥂</span></div>
-        <div class="floating-icon"><span>🎊</span></div>
-    </div>
-
-    <header>
-        <div class="nav-inner">
-            <a href="#top" class="brand" aria-label="Event Planner AI home">
-                <div class="brand-logo">
-                    <img src="/static/event_ai_transparent.svg" alt="Event Planner AI logo">
-                </div>
-            </a>
-            <nav>
-                <div class="nav-links" aria-label="Primary">
-                    <a href="#how-it-works">How it works</a>
-                    <a href="/blog">Blog</a>
-                </div>
-                <div class="nav-auth">
-                    <a href="/login" class="link-muted">Log in</a>
-                    <a href="/signup" class="btn-primary">Start planning free</a>
-                </div>
-            </nav>
-        </div>
+  <div class="am-page am-page-dark">
+    <header class="am-nav">
+      <div class="am-container am-nav-inner">
+        <a class="am-brand" href="/" aria-label="Planora AI home">
+          <img src="/static/planora-logo.svg" alt="Planora AI logo">
+          <span>Professional planning for modern teams</span>
+        </a>
+        <nav class="am-actions" aria-label="Primary">
+          <button class="theme-toggle" type="button" data-theme-toggle aria-pressed="true">Switch to Light</button>
+          <a class="am-btn am-btn-secondary" href="/login">Log in</a>
+          <a class="am-btn am-btn-primary" href="/signup">Start free</a>
+        </nav>
+      </div>
     </header>
 
-    <main id="top">
-        <section class="hero" aria-labelledby="hero-heading">
-            <div>
-                <div class="hero-kicker">
-                    <span class="badge-dot" aria-hidden="true">✨</span>
-                    <span>AI co‑planner for events, offsites &amp; conferences</span>
-                </div>
-                <h1 class="hero-title" id="hero-heading">Plan professional events in minutes with your AI co‑planner.</h1>
-        <!-- Hero subtitle and bullets intentionally left minimal; detailed benefits moved further down the page. -->
-
-                <div class="hero-cta-row">
-                    <a href="/signup" class="btn-primary">Start planning free</a>
-                    <a href="#how-it-works" class="btn-secondary">How it works</a>
-                </div>
-                <div class="hero-cta-subtext"><strong>No credit card required.</strong></div>
-
-                <div class="hero-proof">
-                    <span class="badge">New</span>
-                    <span>Already used for product launches, offsites, and client events.</span>
-                </div>
+    <main class="am-main">
+      <div class="am-container">
+        <section class="am-hero" aria-labelledby="hero-heading">
+          <div class="am-hero-copy">
+            <div class="am-kicker">
+              <span class="am-kicker-dot" aria-hidden="true"></span>
+              Built for corporate offsites, summits, and client-facing events
             </div>
+            <h1 id="hero-heading">Create professional event plans in minutes.</h1>
+            <p>
+              Turn a simple brief into a clear, execution-ready plan with venue options, logistics, budget alignment,
+              and next steps your team can act on immediately.
+            </p>
+            <ul class="am-hero-points" aria-label="Key benefits">
+              <li>Clear plan structure your team can review quickly</li>
+              <li>Relevant venue and vendor options tied to your budget</li>
+              <li>Export-ready output for execution and stakeholder updates</li>
+            </ul>
+            <div class="am-hero-cta">
+              <a class="am-btn am-btn-primary" href="/signup">Create free account</a>
+              <a class="am-btn am-btn-secondary" href="/login">Sign in</a>
+            </div>
+            <div class="am-trust">
+              <strong>SSO-ready</strong>, secure sessions, and built for collaborative event operations.
+            </div>
+          </div>
+
+          <aside class="am-preview" aria-label="Sample planning output">
+            <div class="am-preview-top">
+              <h3>Planning snapshot</h3>
+              <span class="am-preview-status">Ready to execute</span>
+            </div>
+            <div class="am-preview-grid">
+              <div class="am-preview-row"><span>Event</span><span>Leadership Offsite</span></div>
+              <div class="am-preview-row"><span>Location</span><span>Austin, Texas</span></div>
+              <div class="am-preview-row"><span>Attendees</span><span>120</span></div>
+              <div class="am-preview-row"><span>Budget</span><span>$85,000</span></div>
+            </div>
+            <div class="am-preview-subtitle">Delivery checklist</div>
+            <ul class="am-preview-list" aria-label="Delivery checklist">
+              <li><span>Venue shortlist and pricing</span><strong>Complete</strong></li>
+              <li><span>Catering and A/V plan</span><strong>Complete</strong></li>
+              <li><span>Run-of-show timeline</span><strong>In review</strong></li>
+            </ul>
+          </aside>
         </section>
 
-        <section id="how-it-works">
-            <div class="section-header">
-                <div class="section-kicker">How it works</div>
-                <h2 class="section-title">Three simple steps to your next event.</h2>
-            </div>
-            <div class="steps-grid">
-                <article class="step-card">
-                    <div class="step-number">1</div>
-                    <div class="step-title">Sign up</div>
-                    <p class="step-body">Login to access Event Planner AI.</p>
-                </article>
-                <article class="step-card">
-                    <div class="step-number">2</div>
-                    <div class="step-title">Describe your event</div>
-                    <p class="step-body">Tell Event Planner AI your goals, city, dates, guests, and budget inside the app.</p>
-                </article>
-                <article class="step-card">
-                    <div class="step-number">3</div>
-                    <div class="step-title">Get your event plan</div>
-                    <p class="step-body">Review the suggested venues, logistics plan, and marketing assets—then refine with follow‑up questions.</p>
-                </article>
-            </div>
+        <section class="am-section" aria-labelledby="value-heading">
+          <h2 id="value-heading">Why teams choose Planora AI</h2>
+          <p>Focused capabilities designed for speed, quality, and confident decision-making.</p>
+          <div class="am-card-grid">
+            <article class="am-card">
+              <h3>Plan faster</h3>
+              <p>Convert intake details into a structured event strategy without starting from scratch.</p>
+            </article>
+            <article class="am-card">
+              <h3>Source smarter</h3>
+              <p>Generate venue and provider options aligned to budget, audience size, and event goals.</p>
+            </article>
+            <article class="am-card">
+              <h3>Collaborate and export</h3>
+              <p>Share polished plans with stakeholders and download documents for execution workflows.</p>
+            </article>
+          </div>
         </section>
 
-        <section aria-labelledby="cta-heading">
-            <div class="cta-band">
-                <div>
-                    <h2 class="cta-band-title" id="cta-heading">Ready to see your next event planned for you?</h2>
-                    <p class="cta-band-body">Create a free account or log in and generate a complete plan for your next event in under 10 minutes.</p>
-                </div>
-                <div class="cta-band-actions">
-                    <a href="/signup" class="btn-primary">Start planning free</a>
-                    <span class="hero-cta-subtext">Already have an account? <a href="/login" class="link-muted">Log in</a></span>
-                </div>
-            </div>
+        <section class="am-section" aria-labelledby="how-heading">
+          <h2 id="how-heading">How it works</h2>
+          <p>A simple workflow from intake to delivery-ready execution plan.</p>
+          <div class="am-steps">
+            <article class="am-card">
+              <div class="am-step-index">1</div>
+              <h3>Brief your event</h3>
+              <p>Provide event goals, city, budget, dates, and attendance expectations.</p>
+            </article>
+            <article class="am-card">
+              <div class="am-step-index">2</div>
+              <h3>Generate complete plan</h3>
+              <p>Receive multiple planning options for venue, logistics, and delivery structure.</p>
+            </article>
+            <article class="am-card">
+              <div class="am-step-index">3</div>
+              <h3>Refine and execute</h3>
+              <p>Ask follow-up questions, optimize details, and export artifacts for your team.</p>
+            </article>
+          </div>
         </section>
+
+        <section class="am-cta-band" aria-labelledby="cta-heading">
+          <h2 id="cta-heading">Ready to plan your next event with confidence?</h2>
+          <p>Start free and generate your first complete event plan in just a few minutes.</p>
+          <div class="am-cta-actions">
+            <a class="am-btn am-btn-primary" href="/signup">Start free</a>
+            <a class="am-btn am-btn-secondary" href="/login">I already have an account</a>
+          </div>
+        </section>
+
+        <footer class="am-footer" id="resources">
+          <div>© 2026 Planora AI</div>
+          <div class="am-footer-links">
+            <a class="am-link" href="#resources">Privacy</a>
+            <a class="am-link" href="#resources">Terms</a>
+            <a class="am-link" href="/login">Log in</a>
+            <a class="am-link" href="/signup">Sign up</a>
+          </div>
+        </footer>
+      </div>
     </main>
-
-    <footer id="resources">
-            <div class="footer-inner">
-                <div class="footer-links">
-                    <div class="footer-column">
-                        <div class="footer-column-title">Legal</div>
-                        <ul>
-                            <li><a href="#resources">Privacy</a></li>
-                            <li><a href="#resources">Terms</a></li>
-                        </ul>
-                    </div>
-                </div>
-                <div class="footer-auth">
-                    <a href="/login">Log in</a>
-                    <span>·</span>
-                    <a href="/signup">Sign up</a>
-                </div>
-            </div>
-    </footer>
-</div>
+  </div>
+  <script src="/static/theme-toggle.js"></script>
 </body>
 </html>

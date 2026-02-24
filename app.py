@@ -18,7 +18,6 @@ from urllib.parse import urlparse
 from flask import Flask, render_template, request, jsonify, send_from_directory, session, redirect, url_for, Response, stream_with_context, abort, has_request_context
 from flask_migrate import Migrate
 from werkzeug.exceptions import BadRequest
-from werkzeug.security import check_password_hash, generate_password_hash
 from dotenv import load_dotenv
 from email_validator import validate_email, EmailNotValidError
 from authlib.integrations.flask_client import OAuth
@@ -62,7 +61,6 @@ from models import (
     WorkflowVersion,
     Run,
     RunStep,
-    Integration,
     utcnow,
 )
 
@@ -76,24 +74,27 @@ from src.crews.event_planner.crew import (
 from src.crews.event_planner.follow_up import (
     ConversationTurn,
     VariantAnswer,
-    generate_follow_up_answer,
     generate_multi_variant_follow_up_answers,
 )
 from src.tools.perplexity_mcp import PerplexityMCPVenueSearchTool
 from src.utils.document_generator import generate_documents
-from src.utils.logger import LOGGER
+from src.utils.logger import LOGGER, security_log
 from src.utils.email_sender import send_email
+from src.web.runtime_backends import (
+    BackgroundQueue,
+    DistributedRateLimiter,
+    TaskStateStore,
+    create_redis_client,
+)
 
 SECRET_KEY = os.getenv('SECRET_KEY')
 if not SECRET_KEY:
     raise RuntimeError("SECRET_KEY environment variable is required")
 
-# Admin password used for privileged authentication (e.g., tests or admin access)
-ADMIN_PASSWORD = os.getenv('ADMIN_PASSWORD', 'admin123')
+FLASK_ENV = os.getenv('FLASK_ENV', 'development')
 ENABLE_ADMIN_MASTER_PASSWORD = os.getenv('ENABLE_ADMIN_MASTER_PASSWORD', 'false').lower() in (
     '1', 'true', 'yes', 'on'
 )
-FLASK_ENV = os.getenv('FLASK_ENV', 'development')
 
 app = Flask(__name__, static_folder='static', static_url_path='/static')
 app.secret_key = SECRET_KEY
@@ -119,7 +120,8 @@ ACTIVE_SSO_PROVIDERS: set[str] = set()
 # In production you should set SESSION_COOKIE_SECURE=true and
 # SESSION_COOKIE_SAMESITE=Strict so that cookies are only sent over HTTPS
 # and not attached to most cross-site requests.
-session_cookie_secure = os.getenv('SESSION_COOKIE_SECURE', 'false').lower() == 'true'
+default_cookie_secure = 'true' if FLASK_ENV == 'production' else 'false'
+session_cookie_secure = os.getenv('SESSION_COOKIE_SECURE', default_cookie_secure).lower() == 'true'
 # Use Lax by default so OAuth redirects (Google, etc.) preserve the session/state.
 # In production you can override via SESSION_COOKIE_SAMESITE env var if needed.
 session_cookie_samesite = os.getenv('SESSION_COOKIE_SAMESITE', 'Lax')
@@ -184,12 +186,36 @@ def _register_sso_providers() -> None:
 
 
 logger = LOGGER
-# In-memory storage for task status (use Redis/DB for production)
-tasks: Dict[str, Dict[str, Any]] = {}
+
+if ENABLE_ADMIN_MASTER_PASSWORD:
+    logger.warning(
+        "ENABLE_ADMIN_MASTER_PASSWORD is ignored for security hardening. "
+        "Use seeded admin users with normal password auth instead."
+    )
 
 # Simple background worker configuration for generic /api/v1 runs.
 RUN_WORKER_POLL_SECONDS = int(os.getenv('RUN_WORKER_POLL_SECONDS', '5'))
 _run_worker_started = False
+
+# Distributed runtime backends
+REDIS_URL = os.getenv('REDIS_URL')
+RATE_LIMIT_STORAGE_URL = os.getenv('RATE_LIMIT_STORAGE_URL') or REDIS_URL
+RQ_QUEUE_NAME = os.getenv('RQ_QUEUE_NAME', 'default')
+STRICT_CSRF_ENFORCEMENT = os.getenv('STRICT_CSRF_ENFORCEMENT', 'true').lower() in (
+    '1', 'true', 'yes', 'on'
+)
+REDIS_TASK_BACKEND_ENABLED = os.getenv('REDIS_TASK_BACKEND_ENABLED', 'true').lower() in (
+    '1', 'true', 'yes', 'on'
+)
+STRUCTURED_SECURITY_LOGGING_ENABLED = os.getenv('STRUCTURED_SECURITY_LOGGING_ENABLED', 'true').lower() in (
+    '1', 'true', 'yes', 'on'
+)
+
+redis_client = create_redis_client(REDIS_URL) if REDIS_TASK_BACKEND_ENABLED else None
+rate_limit_client = create_redis_client(RATE_LIMIT_STORAGE_URL)
+rate_limiter = DistributedRateLimiter(rate_limit_client)
+task_store = TaskStateStore(redis_client)
+background_queue = BackgroundQueue(redis_client=redis_client, queue_name=RQ_QUEUE_NAME)
 
 # History storage directory
 HISTORY_DIR = 'event_history'
@@ -198,15 +224,17 @@ os.makedirs(HISTORY_DIR, exist_ok=True)
 # Simple validation for task IDs (UUID v4 format)
 TASK_ID_RE = re.compile(r'^[a-f0-9-]{36}$')
 
-# Simple in-memory login rate limiting: max N attempts per window per IP
-LOGIN_ATTEMPTS: Dict[str, Dict[str, Any]] = {}
 LOGIN_MAX_ATTEMPTS = 5
 LOGIN_WINDOW_SECONDS = 60
 
-# Simple in-memory forgot-password rate limiting per IP
-FORGOT_PASSWORD_ATTEMPTS: Dict[str, Dict[str, Any]] = {}
 FORGOT_PASSWORD_MAX_ATTEMPTS = 5
 FORGOT_PASSWORD_WINDOW_SECONDS = 300
+PLAN_EVENT_MAX_ATTEMPTS = int(os.getenv('PLAN_EVENT_MAX_ATTEMPTS', '10'))
+PLAN_EVENT_WINDOW_SECONDS = int(os.getenv('PLAN_EVENT_WINDOW_SECONDS', str(60 * 15)))
+FOLLOW_UP_MAX_ATTEMPTS = int(os.getenv('FOLLOW_UP_MAX_ATTEMPTS', '30'))
+FOLLOW_UP_WINDOW_SECONDS = int(os.getenv('FOLLOW_UP_WINDOW_SECONDS', str(60 * 15)))
+RUN_CREATE_MAX_ATTEMPTS = int(os.getenv('RUN_CREATE_MAX_ATTEMPTS', '30'))
+RUN_CREATE_WINDOW_SECONDS = int(os.getenv('RUN_CREATE_WINDOW_SECONDS', str(60 * 15)))
 
 
 def validate_task_id(task_id: str) -> bool:
@@ -352,6 +380,24 @@ def _error_response(
     return jsonify(payload), status_code
 
 
+def _log_security_event(event: str, **fields: Any) -> None:
+    """Emit structured security events when enabled."""
+    if not STRUCTURED_SECURITY_LOGGING_ENABLED:
+        return
+    security_log(logger, event, **fields)
+
+
+def _rate_limit_response(message: str, *, code: str, retry_after_seconds: int):
+    return jsonify(
+        {
+            'success': False,
+            'error': message,
+            'code': code,
+            'retry_after_seconds': retry_after_seconds,
+        }
+    ), 429
+
+
 def _get_csrf_token() -> str:
     """Return a per-session CSRF token, creating one if necessary."""
     token = session.get('csrf_token')
@@ -392,17 +438,27 @@ def _is_safe_origin() -> bool:
     if not parsed.scheme or not parsed.netloc:
         return False
 
-    # Normalize localhost and 127.0.0.1 for development environments
-    def normalize_host(host: str) -> str:
-        """Normalize localhost and 127.0.0.1 to a canonical form."""
-        if host.startswith('localhost:') or host == 'localhost':
-            return host.replace('localhost', '127.0.0.1')
-        return host
+    def normalize_hostname(hostname: str | None) -> str:
+        value = (hostname or '').strip().lower()
+        if value in {'localhost', 'localhost.localdomain', '127.0.0.1'}:
+            return '127.0.0.1'
+        return value
 
-    normalized_parsed = normalize_host(parsed.netloc)
-    normalized_server = normalize_host(server_host)
+    def normalized_host_port(url_scheme: str, netloc: str) -> tuple[str, int]:
+        probe = urlparse(f'{url_scheme}://{netloc}')
+        hostname = normalize_hostname(probe.hostname)
+        default_port = 443 if url_scheme == 'https' else 80
+        port = probe.port or default_port
+        return hostname, port
 
-    return parsed.scheme == server_scheme and normalized_parsed == normalized_server
+    parsed_host, parsed_port = normalized_host_port(parsed.scheme, parsed.netloc)
+    server_host_norm, server_port_norm = normalized_host_port(server_scheme, server_host)
+
+    return (
+        parsed.scheme == server_scheme
+        and parsed_host == server_host_norm
+        and parsed_port == server_port_norm
+    )
 
 
 def csrf_protect(f):
@@ -416,21 +472,52 @@ def csrf_protect(f):
     def wrapper(*args, **kwargs):
         if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
             if not _is_safe_origin():
+                _log_security_event(
+                    'csrf_blocked_origin',
+                    path=request.path,
+                    method=request.method,
+                    ip=request.remote_addr or 'unknown',
+                    user_id=session.get('user_id'),
+                )
                 return jsonify({
                     "success": False,
                     "error": "Cross-site request blocked by CSRF protection",
+                    "code": "csrf_origin_mismatch",
                 }), 403
 
-            # Optional token-based CSRF: if the client sends a token header,
-            # require that it matches the per-session token.
             header_token = request.headers.get("X-CSRF-Token")
-            if header_token is not None:
-                session_token = session.get("csrf_token")
-                if not session_token or not hmac.compare_digest(header_token, session_token):
-                    return jsonify({
-                        "success": False,
-                        "error": "Invalid CSRF token",
-                    }), 403
+            cookie_name = app.config.get('SESSION_COOKIE_NAME', 'session')
+            has_session_cookie = bool(request.cookies.get(cookie_name))
+            session_token = session.get("csrf_token")
+
+            require_token = STRICT_CSRF_ENFORCEMENT and has_session_cookie
+            if require_token and not header_token:
+                _log_security_event(
+                    'csrf_missing_token',
+                    path=request.path,
+                    method=request.method,
+                    ip=request.remote_addr or 'unknown',
+                    user_id=session.get('user_id'),
+                )
+                return jsonify({
+                    "success": False,
+                    "error": "Invalid CSRF token",
+                    "code": "csrf_invalid",
+                }), 403
+
+            if header_token and (not session_token or not hmac.compare_digest(header_token, session_token)):
+                _log_security_event(
+                    'csrf_invalid_token',
+                    path=request.path,
+                    method=request.method,
+                    ip=request.remote_addr or 'unknown',
+                    user_id=session.get('user_id'),
+                )
+                return jsonify({
+                    "success": False,
+                    "error": "Invalid CSRF token",
+                    "code": "csrf_invalid",
+                }), 403
         return f(*args, **kwargs)
     return wrapper
 
@@ -703,19 +790,24 @@ def get_history_list() -> List[Dict[str, Any]]:
 
 def add_stream_message(task_id: str, content: str, message_type: str = 'status') -> None:
     """Add a streaming message to the task's message queue."""
-    if task_id in tasks:
-        if 'messages' not in tasks[task_id]:
-            tasks[task_id]['messages'] = []
-        tasks[task_id]['messages'].append({
+    task_store.append_message(
+        task_id,
+        {
             'timestamp': datetime.now().isoformat(),
             'content': content,
-            'type': message_type
-        })
+            'type': message_type,
+        },
+    )
 
 
-def run_crew_async(task_id: str, event_details: Dict[str, Any], user_id: int) -> None:
+def execute_event_planning_task(
+    task_id: str,
+    event_details: Dict[str, Any],
+    user_id: int,
+    tenant_id: Optional[int] = None,
+) -> None:
     """
-    Run the event planning crew asynchronously in a background thread.
+    Run event planning for a task id.
 
     Args:
         task_id: Unique identifier for this task
@@ -723,13 +815,12 @@ def run_crew_async(task_id: str, event_details: Dict[str, Any], user_id: int) ->
         user_id: ID of the user who initiated this task
     """
     try:
-        tasks[task_id]['status'] = 'running'
-        tasks[task_id]['message'] = 'Initializing AI agents...'
+        task_store.update_task(task_id, {'status': 'running', 'message': 'Initializing AI agents...'})
         add_stream_message(task_id, '🚀 Starting event planning process...', 'status')
         logger.info(f"Task {task_id}: Starting event planning")
 
         # Initialize crew
-        tasks[task_id]['message'] = 'AI agents finding venue and services...'
+        task_store.update_task(task_id, {'message': 'AI agents finding venue and services...'})
         add_stream_message(task_id, '🤖 Initializing AI agents...', 'status')
         add_stream_message(task_id, '✅ Venue Location Specialist activated', 'status')
         add_stream_message(task_id, '✅ Event Services Coordinator activated', 'status')
@@ -748,7 +839,7 @@ def run_crew_async(task_id: str, event_details: Dict[str, Any], user_id: int) ->
             logger.warning("Failed to log agent tools for task %s: %s", task_id, log_exc)
 
         # Run crew workflow three times to produce three complete plan options.
-        tasks[task_id]['message'] = 'Finding venue and service providers (multiple options)...'
+        task_store.update_task(task_id, {'message': 'Finding venue and service providers (multiple options)...'})
         add_stream_message(task_id, f'📍 Searching for venues in {event_details.get("event_city", "your city")} (Option 1 of 3)...', 'status')
         add_stream_message(task_id, f'🍽️ Finding catering and equipment providers (Option 1 of 3)...', 'status')
         add_stream_message(task_id, '📞 Gathering contact information and pricing (Option 1 of 3)...', 'status')
@@ -824,25 +915,37 @@ def run_crew_async(task_id: str, event_details: Dict[str, Any], user_id: int) ->
         # not run under a request context. Capture tenant_id from the
         # current session before starting the thread and pass it
         # explicitly instead.
-        tenant_id = tasks[task_id].get('tenant_id')
         with app.app_context():
+            if tenant_id is None:
+                task_info = task_store.get_task(task_id) or {}
+                tenant_id = task_info.get('tenant_id')
             save_to_history(task_id, event_details, markdown_result, venue_data, user_id, tenant_id=tenant_id)
 
         # Update task status
         add_stream_message(task_id, '🎉 Event planning completed successfully!', 'status')
-        tasks[task_id]['status'] = 'completed'
-        tasks[task_id]['result'] = markdown_result
-        tasks[task_id]['venue_data'] = venue_data
-        tasks[task_id]['generated_files'] = generated_files
-        tasks[task_id]['message'] = 'Event planning completed successfully!'
+        task_store.update_task(
+            task_id,
+            {
+                'status': 'completed',
+                'result': markdown_result,
+                'venue_data': venue_data,
+                'generated_files': generated_files,
+                'message': 'Event planning completed successfully!',
+            },
+        )
 
         logger.info(f"Task {task_id}: Completed successfully")
 
     except Exception as e:
         error_msg = str(e)
-        tasks[task_id]['status'] = 'failed'
-        tasks[task_id]['error'] = error_msg
-        tasks[task_id]['message'] = f'Error: {error_msg}'
+        task_store.update_task(
+            task_id,
+            {
+                'status': 'failed',
+                'error': error_msg,
+                'message': f'Error: {error_msg}',
+            },
+        )
         logger.error(f"Task {task_id}: Failed - {error_msg}", exc_info=True)
 
 
@@ -943,6 +1046,12 @@ def sso_callback(provider: str):
         token = client.authorize_access_token()
         logger.info("sso_callback: authorize_access_token success for %s", provider)
     except Exception as exc:  # noqa: BLE001
+        _log_security_event(
+            'auth_sso_callback_failed',
+            provider=provider,
+            reason='authorize_access_token_failed',
+            ip=request.remote_addr or 'unknown',
+        )
         logger.error("SSO authorize_access_token failed for %s: %s", provider, exc, exc_info=True)
         return redirect(url_for('login_page'))
 
@@ -974,6 +1083,12 @@ def sso_callback(provider: str):
     email_verified = bool(email_verified_raw)
 
     if not subject:
+        _log_security_event(
+            'auth_sso_callback_failed',
+            provider=provider,
+            reason='missing_subject',
+            ip=request.remote_addr or 'unknown',
+        )
         logger.error("SSO callback missing subject for provider %s", provider)
         return redirect(url_for('login_page'))
 
@@ -1004,6 +1119,12 @@ def sso_callback(provider: str):
             allow_sso_signup=effective.allow_sso_signup,
         )
     except Exception as exc:  # noqa: BLE001
+        _log_security_event(
+            'auth_sso_callback_failed',
+            provider=provider,
+            reason='identity_link_failed',
+            ip=request.remote_addr or 'unknown',
+        )
         logger.error("Failed to link SSO identity for provider %s: %s", provider, exc, exc_info=True)
         return redirect(url_for('login_page'))
 
@@ -1024,6 +1145,12 @@ def sso_callback(provider: str):
         next_url = url_for('index')
 
     logger.info("User %s (ID: %s) logged in via SSO provider %s", user.username, user.id, provider)
+    _log_security_event(
+        'auth_sso_login_success',
+        provider=provider,
+        user_id=user.id,
+        ip=request.remote_addr or 'unknown',
+    )
     return redirect(next_url)
 
 @app.route('/signup')
@@ -1086,17 +1213,22 @@ def forgot_password_page():
 
     # POST: handle HTML form submissions (non-JS fallback) using the same
     # semantics as the JSON API: always return a generic success message,
-    # do not reveal whether the email exists, and apply basic rate-limiting.
+    # do not reveal whether the email exists, and apply distributed rate-limiting.
     ip = request.remote_addr or 'unknown'
-    now = time.time()
-
-    attempt_info = FORGOT_PASSWORD_ATTEMPTS.get(ip)
-    if attempt_info is None or now >= attempt_info.get('reset_at', 0):
-        attempt_info = {'count': 0, 'reset_at': now + FORGOT_PASSWORD_WINDOW_SECONDS}
-        FORGOT_PASSWORD_ATTEMPTS[ip] = attempt_info
-
-    if attempt_info['count'] >= FORGOT_PASSWORD_MAX_ATTEMPTS:
+    limit_key = f"ratelimit:forgot_password_html:{ip}"
+    decision = rate_limiter.check(
+        limit_key,
+        limit=FORGOT_PASSWORD_MAX_ATTEMPTS,
+        window_seconds=FORGOT_PASSWORD_WINDOW_SECONDS,
+    )
+    if not decision.allowed:
         logger.warning("Forgot-password (HTML) rate limit exceeded for IP: %s", ip)
+        _log_security_event(
+            'forgot_password_rate_limited',
+            ip=ip,
+            channel='html',
+            retry_after_seconds=decision.retry_after_seconds,
+        )
         return _success_response(
             'If an account with that email exists, you will receive a password reset link shortly.',
         )
@@ -1104,7 +1236,6 @@ def forgot_password_page():
     email = (request.form.get('email') or '').strip()
 
     if not email:
-        attempt_info['count'] += 1
         return _success_response(
             'If an account with that email exists, you will receive a password reset link shortly.',
         )
@@ -1128,10 +1259,10 @@ def forgot_password_page():
 
             reset_link = f"{base_url}/reset-password?token={raw_token}"
 
-            subject = 'Reset your Event Planner AI password'
+            subject = 'Reset your Planora AI password'
             text_body = (
                 f"Hi {user.username},\n\n"
-                "A password reset was requested for your Event Planner AI account. "
+                "A password reset was requested for your Planora AI account. "
                 f"If you made this request, click the link below to reset your password:\n\n{reset_link}\n\n"
                 "If you did not request a password reset, you can safely ignore this email."
             )
@@ -1145,8 +1276,6 @@ def forgot_password_page():
             email_thread.start()
         except Exception as exc:  # noqa: BLE001
             logger.error("Failed to process forgot-password (HTML) for %s: %s", email, exc, exc_info=True)
-
-    attempt_info['count'] += 1
 
     return _success_response(
         'If an account with that email exists, you will receive a password reset link shortly.',
@@ -1703,6 +1832,25 @@ def api_v1_create_run(workflow_id: int) -> Response:
     tenant_id = _get_active_tenant_id(user)
     if tenant_id is None:
         return _error_response('Tenant context is not available for this user.', status_code=400)
+    run_limit_key = f"ratelimit:create_run:{tenant_id}:{user.id}"
+    run_limit = rate_limiter.check(
+        run_limit_key,
+        limit=RUN_CREATE_MAX_ATTEMPTS,
+        window_seconds=RUN_CREATE_WINDOW_SECONDS,
+    )
+    if not run_limit.allowed:
+        _log_security_event(
+            'workflow_run_rate_limited',
+            user_id=user.id,
+            tenant_id=tenant_id,
+            workflow_id=workflow_id,
+            retry_after_seconds=run_limit.retry_after_seconds,
+        )
+        return _rate_limit_response(
+            'Too many run creation requests. Please try again later.',
+            code='run_create_rate_limited',
+            retry_after_seconds=run_limit.retry_after_seconds,
+        )
 
     workflow = Workflow.query.filter_by(id=workflow_id, tenant_id=tenant_id).first()
     if not workflow:
@@ -1763,8 +1911,13 @@ def api_v1_create_run(workflow_id: int) -> Response:
         logger.error('Failed to create run for workflow_id=%s: %s', workflow_id, exc, exc_info=True)
         return _error_response('Failed to create run.', status_code=500)
 
-    # NOTE: Actual orchestration/worker dispatch is not yet wired; this
-    # endpoint only records the run in the database as "queued".
+    queued = background_queue.enqueue(
+        'app.execute_queued_run',
+        run.public_id,
+        job_timeout=3600,
+    )
+    if not queued:
+        logger.warning("Background queue unavailable; run %s will be processed by local worker loop", run.public_id)
 
     return _success_response(
         'Run created successfully.',
@@ -1957,10 +2110,10 @@ def signup():
 
         # Best-effort welcome email; failures are logged but do not block signup.
         try:
-            welcome_subject = "Welcome to Event Planner AI"
+            welcome_subject = "Welcome to Planora AI"
             welcome_text = (
                 f"Hi {username},\n\n"
-                "Thank you for signing up for Event Planner AI. You can now log in "
+                "Thank you for signing up for Planora AI. You can now log in "
                 "and start planning events with the AI assistant.\n\n"
                 "If you did not create this account, you can ignore this email.\n"
             )
@@ -1989,20 +2142,23 @@ def signup():
 def login():
     """Handle login with database authentication and rate limiting."""
     ip = request.remote_addr or 'unknown'
-    now = time.time()
-
-    # Initialize or reset window
-    attempt_info = LOGIN_ATTEMPTS.get(ip)
-    if attempt_info is None or now >= attempt_info.get('reset_at', 0):
-        attempt_info = {'count': 0, 'reset_at': now + LOGIN_WINDOW_SECONDS}
-        LOGIN_ATTEMPTS[ip] = attempt_info
-
-    # Check if IP is over the limit
-    if attempt_info['count'] >= LOGIN_MAX_ATTEMPTS:
+    limit_key = f"ratelimit:login:{ip}"
+    decision = rate_limiter.check(
+        limit_key,
+        limit=LOGIN_MAX_ATTEMPTS,
+        window_seconds=LOGIN_WINDOW_SECONDS,
+    )
+    if not decision.allowed:
         logger.warning("Rate limit exceeded for IP: %s", ip)
-        return _error_response(
+        _log_security_event(
+            'auth_login_rate_limited',
+            ip=ip,
+            retry_after_seconds=decision.retry_after_seconds,
+        )
+        return _rate_limit_response(
             'Too many login attempts. Please try again later.',
-            status_code=429,
+            code='login_rate_limited',
+            retry_after_seconds=decision.retry_after_seconds,
         )
 
     data = request.get_json() or {}
@@ -2012,7 +2168,11 @@ def login():
     effective = get_effective_sso_settings()
     if effective.sso_enabled and not effective.allow_local_login:
         # When SSO is enforced, block local username/password logins.
-        attempt_info['count'] += 1
+        _log_security_event(
+            'auth_login_blocked_sso_enforced',
+            ip=ip,
+            username=username,
+        )
         logger.info("Local login blocked for username %s because SSO is enforced", username)
         return _error_response(
             'Local login is disabled. Please use single sign-on to access your account.',
@@ -2020,7 +2180,6 @@ def login():
         )
 
     if not username or not password:
-        attempt_info['count'] += 1
         field_errors: Dict[str, str] = {}
         if not username:
             field_errors['username'] = 'Username is required.'
@@ -2032,61 +2191,11 @@ def login():
             status_code=400,
         )
 
-    # If the provided password matches the ADMIN_PASSWORD env var, allow login
-    # regardless of the stored user password. This path is intended for
-    # local testing only and is disabled in production by default.
-    if (
-        ENABLE_ADMIN_MASTER_PASSWORD
-        and FLASK_ENV != 'production'
-        and password == ADMIN_PASSWORD
-    ):
-        try:
-            user = User.query.filter_by(username=username).first()
-            if not user:
-                # Create a minimal user record on first use
-                user = User(
-                    username=username,
-                    email=f"{username}@example.invalid",
-                )
-                user.set_password(ADMIN_PASSWORD)
-                db.session.add(user)
-                db.session.commit()
-
-            if not user.is_active:
-                attempt_info['count'] += 1
-                return jsonify({'success': False, 'error': 'Account is inactive'}), 403
-
-            # On successful login, reset attempts for this IP
-            LOGIN_ATTEMPTS.pop(ip, None)
-
-            # Update last login timestamp
-            user.update_last_login()
-
-            # Set session
-            session['logged_in'] = True
-            session['user_id'] = user.id
-            session['username'] = user.username
-
-            # Ensure tenant context is available for this session
-            try:
-                _set_active_tenant_for_session(user)
-            except Exception as exc:  # noqa: BLE001
-                logger.error("Failed to initialize tenant for admin login %s: %s", username, exc, exc_info=True)
-
-            logger.info(f"Admin password login for {username} (ID: {user.id}) from IP {ip}")
-            return jsonify({'success': True, 'message': 'Login successful'})
-        except Exception as e:
-            db.session.rollback()
-            logger.error(f"Admin password login error for {username}: {e}", exc_info=True)
-            attempt_info['count'] += 1
-            return jsonify({'success': False, 'error': 'Login failed'}), 500
-
     # Fallback: normal username/password authentication
     user = User.query.filter_by(username=username).first()
 
     if user and user.is_active and user.check_password(password):
-        # On successful login, reset attempts for this IP
-        LOGIN_ATTEMPTS.pop(ip, None)
+        rate_limiter.reset(limit_key)
 
         # Update last login timestamp
         user.update_last_login()
@@ -2102,11 +2211,20 @@ def login():
         except Exception as exc:  # noqa: BLE001
             logger.error("Failed to initialize tenant for user %s: %s", username, exc, exc_info=True)
 
+        _log_security_event(
+            'auth_login_success',
+            ip=ip,
+            user_id=user.id,
+            username=user.username,
+        )
         logger.info("User %s (ID: %s) logged in from IP %s", username, user.id, ip)
         return _success_response('Login successful.')
 
-    # Failed login: increment counter
-    attempt_info['count'] += 1
+    _log_security_event(
+        'auth_login_failed',
+        ip=ip,
+        username=username,
+    )
     logger.warning("Failed login attempt for username: %s from IP %s", username, ip)
     return _error_response('Invalid credentials.', status_code=401)
 
@@ -2115,8 +2233,10 @@ def login():
 @csrf_protect
 def logout():
     """Handle logout."""
+    user_id = session.get('user_id')
     username = session.get('username', 'Unknown')
     session.clear()
+    _log_security_event('auth_logout', user_id=user_id, username=username, ip=request.remote_addr or 'unknown')
     logger.info("User %s logged out", username)
     return _success_response('Logged out successfully.')
 
@@ -2151,6 +2271,12 @@ def get_sso_config_admin() -> Response:
         },
     }
 
+    user = get_current_user()
+    _log_security_event(
+        'admin_sso_config_read',
+        user_id=user.id if user else None,
+        ip=request.remote_addr or 'unknown',
+    )
     return _success_response('SSO configuration fetched successfully.', data=data)
 
 
@@ -2230,6 +2356,14 @@ def update_sso_config_admin() -> Response:
 
     # Return fresh effective settings
     effective = get_effective_sso_settings()
+    user = get_current_user()
+    _log_security_event(
+        'admin_sso_config_updated',
+        user_id=user.id if user else None,
+        ip=request.remote_addr or 'unknown',
+        enabled_providers=effective.enabled_providers,
+        sso_enabled=effective.sso_enabled,
+    )
     return _success_response(
         'SSO configuration updated successfully.',
         data={
@@ -2268,20 +2402,25 @@ def forgot_password():
     an email address exists in the system.
     """
     ip = request.remote_addr or 'unknown'
-    now = time.time()
 
     logger.info("/api/forgot-password: Request received from IP %s", ip)
 
-    # Simple per-IP rate limit for forgot-password
-    attempt_info = FORGOT_PASSWORD_ATTEMPTS.get(ip)
-    if attempt_info is None or now >= attempt_info.get('reset_at', 0):
-        attempt_info = {'count': 0, 'reset_at': now + FORGOT_PASSWORD_WINDOW_SECONDS}
-        FORGOT_PASSWORD_ATTEMPTS[ip] = attempt_info
+    limit_key = f"ratelimit:forgot_password_api:{ip}"
+    decision = rate_limiter.check(
+        limit_key,
+        limit=FORGOT_PASSWORD_MAX_ATTEMPTS,
+        window_seconds=FORGOT_PASSWORD_WINDOW_SECONDS,
+    )
+    logger.info("/api/forgot-password: Rate limit check for IP %s (allowed=%s count=%s)", ip, decision.allowed, decision.count)
 
-    logger.info("/api/forgot-password: Rate limit check passed for IP %s (count: %d)", ip, attempt_info['count'])
-
-    if attempt_info['count'] >= FORGOT_PASSWORD_MAX_ATTEMPTS:
+    if not decision.allowed:
         logger.warning("/api/forgot-password: Rate limit exceeded for IP: %s", ip)
+        _log_security_event(
+            'forgot_password_rate_limited',
+            ip=ip,
+            channel='api',
+            retry_after_seconds=decision.retry_after_seconds,
+        )
         # Do not reveal that the rate limit was hit to the end user.
         return _success_response(
             'If an account with that email exists, you will receive a password reset link shortly.',
@@ -2291,7 +2430,6 @@ def forgot_password():
     email = (data.get('email') or '').strip()
 
     if not email:
-        attempt_info['count'] += 1
         return _success_response(
             'If an account with that email exists, you will receive a password reset link shortly.',
         )
@@ -2318,10 +2456,10 @@ def forgot_password():
 
             reset_link = f"{base_url}/reset-password?token={raw_token}"
 
-            subject = 'Reset your Event Planner AI password'
+            subject = 'Reset your Planora AI password'
             text_body = (
                 f"Hi {user.username},\n\n"
-                "A password reset was requested for your Event Planner AI account. "
+                "A password reset was requested for your Planora AI account. "
                 f"If you made this request, click the link below to reset your password:\n\n{reset_link}\n\n"
                 "If you did not request a password reset, you can safely ignore this email."
             )
@@ -2336,12 +2474,13 @@ def forgot_password():
             )
             email_thread.start()
             logger.info("/api/forgot-password: Email thread started for %s", email)
+            _log_security_event(
+                'password_reset_requested',
+                ip=ip,
+                user_id=user.id,
+            )
         except Exception as exc:  # noqa: BLE001
             logger.error("Failed to process forgot-password for %s: %s", email, exc, exc_info=True)
-
-    attempt_info['count'] += 1
-
-    logger.info("/api/forgot-password: Returning success response (rate-limited: %s)", attempt_info['count'] > FORGOT_PASSWORD_MAX_ATTEMPTS)
 
     return _success_response(
         'If an account with that email exists, you will receive a password reset link shortly.',
@@ -2402,6 +2541,11 @@ def reset_password():
     try:
         user.set_password(new_password)
         user.clear_reset_token()
+        _log_security_event(
+            'password_reset_completed',
+            user_id=user.id,
+            ip=request.remote_addr or 'unknown',
+        )
         logger.info('Password reset successful for user id=%s', user.id)
     except Exception as exc:  # noqa: BLE001
         logger.error('Failed to reset password for user id=%s: %s', user.id, exc, exc_info=True)
@@ -2564,6 +2708,25 @@ def plan_event():
             }), 401
 
         tenant_id = session.get('tenant_id')
+        plan_limit_key = f"ratelimit:plan_event:{tenant_id}:{user_id}"
+        plan_limit_decision = rate_limiter.check(
+            plan_limit_key,
+            limit=PLAN_EVENT_MAX_ATTEMPTS,
+            window_seconds=PLAN_EVENT_WINDOW_SECONDS,
+        )
+        if not plan_limit_decision.allowed:
+            _log_security_event(
+                'plan_event_rate_limited',
+                user_id=user_id,
+                tenant_id=tenant_id,
+                retry_after_seconds=plan_limit_decision.retry_after_seconds,
+            )
+            return _rate_limit_response(
+                'Too many event planning requests. Please try again later.',
+                code='plan_event_rate_limited',
+                retry_after_seconds=plan_limit_decision.retry_after_seconds,
+            )
+
         tenant = Tenant.query.get(tenant_id) if tenant_id is not None else None
         plan_name = (tenant.plan if tenant and tenant.plan else 'standard').lower()
         plan_limits = {
@@ -2618,26 +2781,43 @@ def plan_event():
         # Generate unique task ID
         task_id = str(uuid.uuid4())
 
-        # Initialize task status
-        tasks[task_id] = {
+        # Initialize task state in the distributed task store
+        task_store.create_task(task_id, {
             'status': 'pending',
             'message': 'Task queued',
             'event_details': event_details,
-'created_at': datetime.now().isoformat(),
+            'created_at': datetime.now().isoformat(),
             'messages': [],
             # Capture tenant_id at request time so that the background
             # thread can persist history without needing the session
             # proxy (which is tied to request context).
             'tenant_id': session.get('tenant_id'),
-        }
+            'user_id': user_id,
+        })
 
-        # Start background thread
-        thread = threading.Thread(
-            target=run_crew_async,
-            args=(task_id, event_details, user_id),
-            daemon=True
+        tenant_id = session.get('tenant_id')
+        queued = background_queue.enqueue(
+            'app.execute_event_planning_task',
+            task_id,
+            event_details,
+            user_id,
+            tenant_id,
+            job_timeout=3600,
         )
-        thread.start()
+        if not queued:
+            # Local fallback for development environments without Redis/RQ.
+            thread = threading.Thread(
+                target=execute_event_planning_task,
+                args=(task_id, event_details, user_id, tenant_id),
+                daemon=True,
+            )
+            thread.start()
+            logger.warning(
+                "Background queue unavailable; using local thread fallback for task %s",
+                task_id,
+            )
+        else:
+            logger.info("Task %s: Enqueued for distributed execution", task_id)
 
         logger.info(f"Task {task_id}: Created for event '{event_details.get('event_topic')}'")
 
@@ -2667,33 +2847,147 @@ def plan_event():
         }), 500
 
 
+def _is_event_planner_input(payload: Any) -> bool:
+    if not isinstance(payload, dict):
+        return False
+    required = {
+        'event_topic',
+        'event_description',
+        'event_city',
+        'tentative_date',
+        'expected_participants',
+        'budget',
+        'venue_type',
+    }
+    return required.issubset(set(payload.keys()))
+
+
+def execute_queued_run(run_public_id: str) -> None:
+    """Execute one queued run; suitable for RQ worker execution."""
+    with app.app_context():
+        run = Run.query.filter_by(public_id=run_public_id).first()
+        if not run:
+            logger.warning("Worker: run %s not found", run_public_id)
+            return
+        if run.status not in {'queued', 'running'}:
+            logger.info("Worker: run %s already in terminal state %s", run_public_id, run.status)
+            return
+
+        run.status = 'running'
+        run.started_at = utcnow()
+        db.session.add(run)
+        db.session.commit()
+
+        try:
+            if _is_event_planner_input(run.input):
+                event_details: Dict[str, Any] = dict(run.input or {})
+                model_key = (event_details.get('model_key') or 'basic')
+                crew, _agents, _task_defs = initialize_crew(model_key)
+                markdown_plan = run_event_crew(
+                    crew,
+                    event_details,
+                    output_format='markdown',
+                )
+
+                try:
+                    venue_data = load_venue_details('venue_details.json') or {}
+                except Exception as venue_exc:  # noqa: BLE001
+                    logger.warning(
+                        "Worker: failed to load venue details for run %s: %s",
+                        run.public_id,
+                        venue_exc,
+                    )
+                    venue_data = {}
+
+                run.output = {
+                    'kind': 'event_planner',
+                    'plan_markdown': markdown_plan,
+                    'event_details': event_details,
+                    'venue_data': venue_data,
+                }
+
+                if run.created_by is not None:
+                    existing_event = Event.query.filter_by(
+                        task_id=run.public_id,
+                        user_id=run.created_by,
+                    ).first()
+                    if existing_event is None:
+                        tentative_date = None
+                        if event_details.get('tentative_date'):
+                            try:
+                                tentative_date = datetime.strptime(
+                                    event_details['tentative_date'], '%Y-%m-%d'
+                                ).date()
+                            except ValueError:
+                                logger.warning(
+                                    "Worker: invalid tentative_date %s for run %s",
+                                    event_details.get('tentative_date'),
+                                    run.public_id,
+                                )
+
+                        event_date_mode = event_details.get('event_date_mode')
+                        start_date = None
+                        end_date = None
+                        if event_date_mode == 'range':
+                            start_raw = event_details.get('event_start_date')
+                            end_raw = event_details.get('event_end_date')
+                            if start_raw and end_raw:
+                                try:
+                                    start_date = datetime.strptime(start_raw, '%Y-%m-%d').date()
+                                    end_date = datetime.strptime(end_raw, '%Y-%m-%d').date()
+                                except ValueError:
+                                    logger.warning(
+                                        "Worker: invalid event_start_date/event_end_date for run %s",
+                                        run.public_id,
+                                    )
+
+                        event = Event(
+                            task_id=run.public_id,
+                            user_id=run.created_by,
+                            tenant_id=run.tenant_id,
+                            event_topic=event_details.get('event_topic', ''),
+                            event_description=event_details.get('event_description'),
+                            event_city=event_details.get('event_city'),
+                            tentative_date=tentative_date,
+                            expected_participants=event_details.get('expected_participants'),
+                            budget=event_details.get('budget'),
+                            venue_type=event_details.get('venue_type'),
+                            event_date_mode=event_date_mode,
+                            event_start_date=start_date,
+                            event_end_date=end_date,
+                            result=markdown_plan,
+                        )
+                        event.set_venue_data(venue_data or None)
+                        db.session.add(event)
+
+                run.status = 'completed'
+                run.completed_at = utcnow()
+                logger.info("Worker: completed Event Planner run %s", run.public_id)
+
+            else:
+                run.output = {
+                    'echo_input': run.input or {},
+                    'note': 'Run executed by placeholder engine (no domain-specific handler matched).',
+                }
+                run.status = 'completed'
+                run.completed_at = utcnow()
+                logger.info("Worker: completed generic run %s (echo mode)", run.public_id)
+
+        except Exception as run_exc:  # noqa: BLE001
+            logger.error("Worker: execution error for run %s: %s", run.public_id, run_exc, exc_info=True)
+            run.status = 'failed'
+            run.error = {
+                'message': str(run_exc),
+                'kind': 'execution_error',
+            }
+            run.completed_at = utcnow()
+        finally:
+            db.session.add(run)
+            db.session.commit()
+
+
 def _run_worker_loop() -> None:
-    """Background loop that advances queued Run records.
-
-    For now this is a lightweight orchestrator that supports two modes:
-
-    1. If the Run.input looks like an Event Planner payload (has the
-       expected event_* fields), it will execute the existing
-       Event Planner crew (initialize_crew + run_event_crew) and
-       store the generated markdown plan in Run.output.
-    2. Otherwise it falls back to a simple echo of the input so that
-       non-event workflows still complete without error.
-    """
-
-    def _is_event_planner_input(payload: Any) -> bool:
-        if not isinstance(payload, dict):
-            return False
-        required = {
-            'event_topic',
-            'event_description',
-            'event_city',
-            'tentative_date',
-            'expected_participants',
-            'budget',
-            'venue_type',
-        }
-        return required.issubset(set(payload.keys()))
-
+    """Fallback local worker loop when distributed queue is unavailable."""
     with app.app_context():
         while True:
             try:
@@ -2710,134 +3004,7 @@ def _run_worker_loop() -> None:
                     continue
 
                 for run in pending_runs:
-                    logger.info("Worker: starting run %s (workflow_id=%s)", run.public_id, run.workflow_id)
-                    run.status = 'running'
-                    run.started_at = utcnow()
-                    db.session.add(run)
-
-                    try:
-                        # Branch 1: Event Planner crew execution
-                        if _is_event_planner_input(run.input):
-                            event_details: Dict[str, Any] = dict(run.input or {})
-
-                            # Reuse existing crew configuration, allowing runs to
-                            # optionally specify a model_key / crew mode.
-                            model_key = (event_details.get('model_key') or 'basic')
-                            crew, agents, tasks = initialize_crew(model_key)
-                            markdown_plan = run_event_crew(
-                                crew,
-                                event_details,
-                                output_format='markdown',
-                            )
-
-                            # Load structured venue data from the same JSON file
-                            # used by the existing web flow, if available.
-                            try:
-                                venue_data = load_venue_details('venue_details.json') or {}
-                            except Exception as venue_exc:  # noqa: BLE001
-                                logger.warning(
-                                    "Worker: failed to load venue details for run %s: %s",
-                                    run.public_id,
-                                    venue_exc,
-                                )
-                                venue_data = {}
-
-                            run.output = {
-                                'kind': 'event_planner',
-                                'plan_markdown': markdown_plan,
-                                'event_details': event_details,
-                                'venue_data': venue_data,
-                            }
-
-                            # Optionally persist into the Event history table so that
-                            # /api/history reflects SaaS runs as well. We only do this
-                            # when the run has a created_by user.
-                            if run.created_by is not None:
-                                # Avoid duplicating history entries if the worker
-                                # restarts and reprocesses an already-completed run.
-                                existing_event = Event.query.filter_by(
-                                    task_id=run.public_id,
-                                    user_id=run.created_by,
-                                ).first()
-                                if existing_event is None:
-                                    # Parse dates from event_details, mirroring the
-                                    # logic in save_to_history / _normalize_and_validate_event_dates.
-                                    tentative_date = None
-                                    if event_details.get('tentative_date'):
-                                        try:
-                                            tentative_date = datetime.strptime(
-                                                event_details['tentative_date'], '%Y-%m-%d'
-                                            ).date()
-                                        except ValueError:
-                                            logger.warning(
-                                                "Worker: invalid tentative_date %s for run %s",
-                                                event_details.get('tentative_date'),
-                                                run.public_id,
-                                            )
-
-                                    event_date_mode = event_details.get('event_date_mode')
-                                    start_date = None
-                                    end_date = None
-                                    if event_date_mode == 'range':
-                                        start_raw = event_details.get('event_start_date')
-                                        end_raw = event_details.get('event_end_date')
-                                        if start_raw and end_raw:
-                                            try:
-                                                start_date = datetime.strptime(start_raw, '%Y-%m-%d').date()
-                                                end_date = datetime.strptime(end_raw, '%Y-%m-%d').date()
-                                            except ValueError:
-                                                logger.warning(
-                                                    "Worker: invalid event_start_date/event_end_date for run %s",
-                                                    run.public_id,
-                                                )
-
-                                    event = Event(
-                                        task_id=run.public_id,
-                                        user_id=run.created_by,
-                                        tenant_id=run.tenant_id,
-                                        event_topic=event_details.get('event_topic', ''),
-                                        event_description=event_details.get('event_description'),
-                                        event_city=event_details.get('event_city'),
-                                        tentative_date=tentative_date,
-                                        expected_participants=event_details.get('expected_participants'),
-                                        budget=event_details.get('budget'),
-                                        venue_type=event_details.get('venue_type'),
-                                        event_date_mode=event_date_mode,
-                                        event_start_date=start_date,
-                                        event_end_date=end_date,
-                                        result=markdown_plan,
-                                    )
-                                    # Persist venue_data (if any) alongside the result.
-                                    event.set_venue_data(venue_data or None)
-                                    db.session.add(event)
-
-                            run.status = 'completed'
-                            run.completed_at = utcnow()
-                            logger.info("Worker: completed Event Planner run %s", run.public_id)
-
-                        # Branch 2: generic echo fallback
-                        else:
-                            run.output = {
-                                'echo_input': run.input or {},
-                                'note': 'Run executed by placeholder engine (no domain-specific handler matched).',
-                            }
-                            run.status = 'completed'
-                            run.completed_at = utcnow()
-                            logger.info("Worker: completed generic run %s (echo mode)", run.public_id)
-
-                    except Exception as run_exc:  # noqa: BLE001
-                        logger.error("Worker: execution error for run %s: %s", run.public_id, run_exc, exc_info=True)
-                        run.status = 'failed'
-                        run.error = {
-                            'message': str(run_exc),
-                            'kind': 'execution_error',
-                        }
-                        run.completed_at = utcnow()
-                        db.session.add(run)
-
-                    db.session.add(run)
-
-                db.session.commit()
+                    execute_queued_run(run.public_id)
             except Exception as exc:  # noqa: BLE001
                 db.session.rollback()
                 logger.error("Worker loop error: %s", exc, exc_info=True)
@@ -2848,6 +3015,9 @@ def _start_run_worker_if_needed() -> None:
     """Start the background run worker thread once per process."""
     global _run_worker_started
     if _run_worker_started:
+        return
+    if background_queue.enabled:
+        logger.info("Background run worker loop disabled; RQ queue is enabled")
         return
     _run_worker_started = True
 
@@ -3022,6 +3192,26 @@ def follow_up(task_id: str):
     user_id = session.get('user_id')
     if not user_id:
         return jsonify({'success': False, 'error': 'User not authenticated'}), 401
+    tenant_id = session.get('tenant_id')
+
+    limit_key = f"ratelimit:follow_up:{tenant_id}:{user_id}"
+    follow_up_limit = rate_limiter.check(
+        limit_key,
+        limit=FOLLOW_UP_MAX_ATTEMPTS,
+        window_seconds=FOLLOW_UP_WINDOW_SECONDS,
+    )
+    if not follow_up_limit.allowed:
+        _log_security_event(
+            'follow_up_rate_limited',
+            user_id=user_id,
+            tenant_id=tenant_id,
+            retry_after_seconds=follow_up_limit.retry_after_seconds,
+        )
+        return _rate_limit_response(
+            'Too many follow-up requests. Please try again later.',
+            code='follow_up_rate_limited',
+            retry_after_seconds=follow_up_limit.retry_after_seconds,
+        )
 
     data = request.get_json() or {}
     question = (data.get('question') or '').strip()
@@ -3030,19 +3220,25 @@ def follow_up(task_id: str):
 
     # Ensure we have a completed task and base context
     event_for_hydration: Event | None = None
-    if task_id not in tasks:
+    task_info = task_store.get_task(task_id)
+    if task_info is None:
         # Try to hydrate from DB
-        event_for_hydration = Event.query.filter_by(task_id=task_id, user_id=user_id).first()
+        query = Event.query.filter_by(task_id=task_id, user_id=user_id)
+        if tenant_id is not None:
+            query = query.filter_by(tenant_id=tenant_id)
+        event_for_hydration = query.first()
         if not event_for_hydration:
             return jsonify({'success': False, 'error': 'Event not found'}), 404
 
-        tasks[task_id] = {
+        task_info = {
             'status': 'completed',
             'message': 'Event planning completed successfully!',
             'result': event_for_hydration.result or '',
             'venue_data': event_for_hydration.get_venue_data() or {},
             'messages': [],
-'event_details': {
+            'user_id': user_id,
+            'tenant_id': tenant_id,
+            'event_details': {
                 'event_topic': event_for_hydration.event_topic,
                 'event_description': event_for_hydration.event_description or '',
                 'event_city': event_for_hydration.event_city or '',
@@ -3062,8 +3258,8 @@ def follow_up(task_id: str):
                 'venue_type': event_for_hydration.venue_type or '',
             },
         }
+        task_store.create_task(task_id, task_info)
 
-    task_info = tasks[task_id]
     if task_info.get('status') != 'completed':
         return jsonify({
             'success': False,
@@ -3080,6 +3276,7 @@ def follow_up(task_id: str):
             continue
 
     history_raw.append({'role': 'user', 'content': question, 'timestamp': datetime.now().isoformat()})
+    task_store.update_task(task_id, {'conversation': history_raw})
 
     # Initial status message for the stream
     add_stream_message(task_id, '💬 Considering your follow-up question...', 'status')
@@ -3206,6 +3403,7 @@ def follow_up(task_id: str):
                     'timestamp': datetime.now().isoformat(),
                 }
             )
+        task_store.update_task(task_id, {'conversation': history_raw})
 
         # Return the multi-variant payload as JSON so non-SSE clients (and the
         # frontend) can render the follow-up response directly.
@@ -3247,13 +3445,30 @@ def get_status(task_id: str):
             'error': 'Invalid task ID'
         }), 400
 
-    if task_id not in tasks:
-        return jsonify({
-            'success': False,
-            'error': 'Task not found'
-        }), 404
+    user_id = session.get('user_id')
+    tenant_id = session.get('tenant_id')
+    task_info = task_store.get_task(task_id)
+    if task_info is None:
+        event_query = Event.query.filter_by(task_id=task_id, user_id=user_id)
+        if tenant_id is not None:
+            event_query = event_query.filter_by(tenant_id=tenant_id)
+        event = event_query.first()
+        if not event:
+            return jsonify({
+                'success': False,
+                'error': 'Task not found'
+            }), 404
+        task_info = {
+            'status': 'completed',
+            'message': 'Event planning completed successfully!',
+            'result': event.result or '',
+            'venue_data': event.get_venue_data() or {},
+        }
+    elif task_info.get('user_id') not in (None, user_id):
+        return jsonify({'success': False, 'error': 'Task not found'}), 404
+    elif tenant_id is not None and task_info.get('tenant_id') not in (None, tenant_id):
+        return jsonify({'success': False, 'error': 'Task not found'}), 404
 
-    task_info = tasks[task_id]
     status = task_info['status']
 
     response = {
@@ -3298,9 +3513,10 @@ def download_result(task_id: str):
     venue_data: dict[str, Any] | None = None
     generated_files: dict[str, str] = {}
 
-    # First, try in-memory task (recent run with streaming)
-    if task_id in tasks:
-        task_info = tasks[task_id]
+    tenant_id = session.get('tenant_id')
+
+    task_info = task_store.get_task(task_id)
+    if task_info is not None and task_info.get('user_id') in (None, user_id) and task_info.get('tenant_id') in (None, tenant_id):
         if task_info.get('status') != 'completed':
             return jsonify({'error': 'Task not completed yet'}), 400
 
@@ -3309,7 +3525,10 @@ def download_result(task_id: str):
         generated_files = task_info.get('generated_files', {}) or {}
     else:
         # Fallback: hydrate from database for historical events
-        event = Event.query.filter_by(task_id=task_id, user_id=user_id).first()
+        query = Event.query.filter_by(task_id=task_id, user_id=user_id)
+        if tenant_id is not None:
+            query = query.filter_by(tenant_id=tenant_id)
+        event = query.first()
         if not event:
             return jsonify({'error': 'Task not found'}), 404
 
@@ -3340,9 +3559,10 @@ def download_result(task_id: str):
         if not output_file or not os.path.exists(output_file):
             return jsonify({'error': f'{file_format.upper()} file not found'}), 404
 
-        # If this is an in-memory task, merge the newly generated file path
-        if task_id in tasks:
-            tasks[task_id].setdefault('generated_files', {}).update(new_files)
+        if task_info is not None:
+            merged_files = dict(generated_files)
+            merged_files.update(new_files)
+            task_store.update_task(task_id, {'generated_files': merged_files})
 
     directory = os.path.dirname(output_file)
     filename = os.path.basename(output_file)
@@ -3384,33 +3604,44 @@ def stream_updates(task_id: str):
         )
 
     def generate():
-        if task_id not in tasks:
+        user_id = session.get('user_id')
+        tenant_id = session.get('tenant_id')
+        task_info = task_store.get_task(task_id)
+        if task_info is None:
+            yield f"data: {json.dumps({'error': 'Task not found'})}\\n\\n"
+            return
+        if task_info.get('user_id') not in (None, user_id):
+            yield f"data: {json.dumps({'error': 'Task not found'})}\\n\\n"
+            return
+        if tenant_id is not None and task_info.get('tenant_id') not in (None, tenant_id):
             yield f"data: {json.dumps({'error': 'Task not found'})}\\n\\n"
             return
 
         last_index = 0
         while True:
-            if task_id in tasks:
-                task_info = tasks[task_id]
-                messages = task_info.get('messages', [])
-
-                # Send new messages
-                new_messages = messages[last_index:]
-                for msg in new_messages:
-                    yield f"data: {json.dumps(msg)}\n\n"
-
-                last_index = len(messages)
-
-                # Check if task is complete
-                status = task_info.get('status')
-                if status == 'completed':
-                    yield f"data: {json.dumps({'type': 'complete', 'task_id': task_id})}\n\n"
-                    break
-                elif status == 'failed':
-                    yield f"data: {json.dumps({'type': 'error', 'content': task_info.get('error', 'Unknown error')})}\n\n"
-                    break
-            else:
+            current = task_store.get_task(task_id)
+            if current is None:
                 yield f"data: {json.dumps({'error': 'Task not found'})}\n\n"
+                break
+            if current.get('user_id') not in (None, user_id):
+                yield f"data: {json.dumps({'error': 'Task not found'})}\n\n"
+                break
+            if tenant_id is not None and current.get('tenant_id') not in (None, tenant_id):
+                yield f"data: {json.dumps({'error': 'Task not found'})}\n\n"
+                break
+
+            new_messages = task_store.get_messages_since(task_id, last_index)
+            for msg in new_messages:
+                yield f"data: {json.dumps(msg)}\n\n"
+
+            last_index += len(new_messages)
+
+            status = current.get('status')
+            if status == 'completed':
+                yield f"data: {json.dumps({'type': 'complete', 'task_id': task_id})}\n\n"
+                break
+            if status == 'failed':
+                yield f"data: {json.dumps({'type': 'error', 'content': current.get('error', 'Unknown error')})}\n\n"
                 break
 
             time.sleep(0.5)

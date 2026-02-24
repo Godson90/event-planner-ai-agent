@@ -32,6 +32,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const loginSsoCaptionEl = document.getElementById('login-sso-caption');
 
     let currentConfig = null;
+    let csrfToken = null;
 
     function showError(msg) {
         if (errorEl) {
@@ -198,11 +199,10 @@ document.addEventListener('DOMContentLoaded', () => {
         }
 
         try {
+            const headers = await getJsonHeaders();
             const resp = await fetch('/api/admin/sso-config', {
                 method: 'PUT',
-                headers: {
-                    'Content-Type': 'application/json',
-                },
+                headers,
                 body: JSON.stringify(payload),
             });
 
@@ -245,9 +245,10 @@ document.addEventListener('DOMContentLoaded', () => {
         logoutBtn.addEventListener('click', async () => {
             if (!confirm('Are you sure you want to logout?')) return;
             try {
+                const headers = await getJsonHeaders();
                 const resp = await fetch('/api/logout', {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
+                    headers,
                 });
                 if (resp.ok) {
                     window.location.href = '/login';
@@ -269,4 +270,23 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     loadConfig();
+
+    async function getCsrfToken() {
+        if (csrfToken) return csrfToken;
+        const response = await fetch('/api/csrf-token');
+        if (!response.ok) return null;
+        const headerToken = response.headers.get('X-CSRF-Token');
+        const data = await response.json().catch(() => null);
+        csrfToken = headerToken || (data && data.csrf_token) || null;
+        return csrfToken;
+    }
+
+    async function getJsonHeaders() {
+        const headers = { 'Content-Type': 'application/json' };
+        const token = await getCsrfToken();
+        if (token) {
+            headers['X-CSRF-Token'] = token;
+        }
+        return headers;
+    }
 });

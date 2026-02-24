@@ -3,6 +3,8 @@ document.addEventListener('DOMContentLoaded', () => {
   wireLogoutButton();
 });
 
+let csrfToken = null;
+
 async function loadProfilePage() {
   const usernameTitleEl = document.getElementById('profile-username');
   const emailSubtitleEl = document.getElementById('profile-email');
@@ -87,11 +89,10 @@ function wireLogoutButton() {
     if (!confirm('Are you sure you want to logout?')) return;
 
     try {
+      const headers = await getJsonHeaders();
       const response = await fetch('/api/logout', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
+        headers,
       });
 
       if (response.ok) {
@@ -104,4 +105,25 @@ function wireLogoutButton() {
       alert('Logout failed. Please try again.');
     }
   });
+}
+
+async function getCsrfToken() {
+  if (csrfToken) return csrfToken;
+  const response = await fetch('/api/csrf-token');
+  if (!response.ok) return null;
+  const headerToken = response.headers.get('X-CSRF-Token');
+  const data = await response.json().catch(() => null);
+  csrfToken = headerToken || (data && data.csrf_token) || null;
+  return csrfToken;
+}
+
+async function getJsonHeaders() {
+  const headers = {
+    'Content-Type': 'application/json',
+  };
+  const token = await getCsrfToken();
+  if (token) {
+    headers['X-CSRF-Token'] = token;
+  }
+  return headers;
 }

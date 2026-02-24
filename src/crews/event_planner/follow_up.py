@@ -1,4 +1,4 @@
-"""Follow-up answer helper for Event Planner AI.
+"""Follow-up answer helper for Planora AI.
 
 Provides a lightweight way to answer user questions about an already-generated
 event plan using the stored markdown and venue data, without re-running the
@@ -100,7 +100,7 @@ def _build_messages(
     event_meta_block = "\n".join(event_meta_lines) if event_meta_lines else "(No structured event metadata available.)"
 
     system_prompt = (
-        "You are the Event Planner AI. You are answering follow-up questions "
+        "You are the Planora AI. You are answering follow-up questions "
         "about an event plan that has already been generated.\n\n"
         "You MUST stay grounded in the provided event plan and venue details. "
         "Do not invent new venues, vendors, or specific prices that are not "

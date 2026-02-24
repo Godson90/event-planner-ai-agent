@@ -1,5 +1,5 @@
 /**
- * Event Planner AI - ChatGPT-Style Frontend
+ * Planora AI - ChatGPT-Style Frontend
  * Conversational interface for event planning
  */
 
@@ -78,7 +78,7 @@ function autoResizeTextarea() {
 // ===== Conversation Flow =====
 function startConversation() {
     state.currentStep = ConversationSteps.EVENT_TOPIC;
-    addAIMessage("Hi! I'm your Event Planner AI assistant. I'll help you plan your perfect event. Let's get started!\n\nWhat's your event topic or name?");
+    addAIMessage("Hi! I'm your Planora AI assistant. I'll help you plan your perfect event. Let's get started!\n\nWhat's your event topic or name?");
 }
 
 function handleSend() {

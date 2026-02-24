@@ -1,4 +1,4 @@
-# Event Planner AI - Web Interface
+# Planora AI - Web Interface
 
 A simple and elegant web interface for the Event Planner Crew AI system, powered by CrewAI and multiple intelligent agents working together to plan your perfect event.
 
@@ -240,15 +240,30 @@ FLASK_DEBUG=True
 These variables control production-hardening behaviour and should be reviewed before deploying:
 
 - `SECRET_KEY` (required): must be a long, random value in production. Changing it invalidates all existing sessions.
-- `ADMIN_PASSWORD` (required): base password value. In production, set this to a strong, unique secret and avoid reusing it elsewhere.
-- `ENABLE_ADMIN_MASTER_PASSWORD` (default: `false`): when set to a truthy value **and** `FLASK_ENV != 'production'`, allows a special "master password" login path for local testing. Leave this **disabled** in production.
-- `SESSION_COOKIE_SECURE` (default: `false`): set to `true` in production so cookies are only sent over HTTPS.
-- `SESSION_COOKIE_SAMESITE` (default: `Strict`): recommended `Strict` in production to reduce CSRF risk; you may relax to `Lax` if you need cross-site navigation behaviour.
+- `ADMIN_PASSWORD` (legacy): do not rely on env-based admin bypasses. Use seeded users with normal password auth.
+- `ENABLE_ADMIN_MASTER_PASSWORD` is ignored by the application as part of security hardening.
+- `SESSION_COOKIE_SECURE` (default: `true` in production, `false` in development): keeps cookies HTTPS-only in production.
+- `SESSION_COOKIE_SAMESITE` (default: `Lax`): `Lax` preserves OAuth redirect flows; use `Strict` only if your deployment does not require cross-site auth redirects.
 - `SESSION_LIFETIME_SECONDS` (default: `1800`): lifetime of authenticated sessions in seconds. Shorter values reduce exposure if a cookie is stolen.
 - `MAX_CONTENT_LENGTH` (default: `2097152`): maximum HTTP request size in bytes. Lower this if you do not expect large payloads.
 - `APP_EXTERNAL_HOST` / `APP_EXTERNAL_SCHEME` (optional): if the app is served behind a reverse proxy or different public hostname, set these so CSRF origin checks can compare against the **external** origin instead of `request.host`.
+- `STRICT_CSRF_ENFORCEMENT` (default: `true`): requires `X-CSRF-Token` on state-changing session-auth requests.
+- `REDIS_URL`: Redis connection used for distributed task status and queueing.
+- `RATE_LIMIT_STORAGE_URL` (default: `REDIS_URL`): Redis connection for distributed rate limits.
+- `RQ_QUEUE_NAME` (default: `default`): queue used for async event and run processing.
+- `REDIS_TASK_BACKEND_ENABLED` (default: `true`): toggles Redis task backend and RQ enqueue path.
+- `STRUCTURED_SECURITY_LOGGING_ENABLED` (default: `true`): enables JSON-formatted security audit events.
+- `SECURITY_LOG_LEVEL` (default: `INFO`): log level for structured security logs.
 
 The app also automatically applies common security headers (CSP, HSTS in production, X-Frame-Options, X-Content-Type-Options, Referrer-Policy) to all responses.
+
+### Secure local admin setup (no master-password bypass)
+
+Use a normal seeded admin user instead of any environment-password bypass:
+
+1. Create an admin record in the database with a strong unique password.
+2. Log in through `/login` using that username/password.
+3. Keep `ENABLE_ADMIN_MASTER_PASSWORD` unset/false (it is ignored by hardened builds).
 
 ### Email configuration
 

@@ -269,7 +269,7 @@ class TenantMembership(db.Model):
 
 class BlogPost(db.Model):
     __tablename__ = "blog_posts"
-    """Blog post model for public Event Planner AI articles."""
+    """Blog post model for public Planora AI articles."""
 
     __tablename__ = 'blog_posts'
 
