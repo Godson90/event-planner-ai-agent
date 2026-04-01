@@ -1,4 +1,5 @@
 pydantic
+requests>=2.31.0
 # Core dependencies
 crewai
 flask

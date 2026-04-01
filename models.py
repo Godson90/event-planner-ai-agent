@@ -140,6 +140,12 @@ class Event(db.Model):
     # Results
     result = db.Column(db.Text)  # Markdown content
     venue_data = db.Column(db.Text)  # JSON blob
+    # Structured EventPlanV2 payload and quality metadata
+    plan_json = db.Column(db.JSON, nullable=True)
+    quality_gates = db.Column(db.JSON, nullable=True)
+    quality_score = db.Column(db.Float, nullable=True)
+    revision_count = db.Column(db.Integer, nullable=False, default=0)
+    last_stage = db.Column(db.String(64), nullable=True)
     
     # Timestamps
     created_at = db.Column(db.DateTime, default=utcnow, nullable=False, index=True)
@@ -198,6 +204,9 @@ class Event(db.Model):
             'expected_participants': self.expected_participants,
             'budget': self.budget,
             'venue_type': self.venue_type,
+            'quality_score': self.quality_score,
+            'revision_count': self.revision_count,
+            'last_stage': self.last_stage,
             'created_at': self.created_at.isoformat() if self.created_at else None,
             'expires_at': self.expires_at.isoformat() if self.expires_at else None,
         }
@@ -205,6 +214,8 @@ class Event(db.Model):
         if include_result:
             data['result'] = self.result
             data['venue_data'] = self.get_venue_data()
+            data['plan_json'] = self.plan_json or {}
+            data['quality_gates'] = self.quality_gates or {}
         
         return data
     

@@ -25,6 +25,16 @@ let state = {
     taskId: null,
     statusCheckInterval: null,
     modelKey: 'basic',
+    planningPreferences: {
+        risk_tolerance: 'medium',
+        quality_mode: 'high',
+        style: 'detailed',
+    },
+    constraints: {
+        accessibility: '',
+        must_include: [],
+        must_exclude: [],
+    },
     csrfToken: null,
 };
 
@@ -260,10 +270,14 @@ async function processUserInput(input) {
             try {
                 showTypingIndicator();
                 const headers = await getJsonHeaders();
+                const followUpMode = detectFollowUpMode(input);
                 const response = await fetch(`/api/follow-up/${state.taskId}`, {
                     method: 'POST',
                     headers,
-                    body: JSON.stringify({ question: input })
+                    body: JSON.stringify({
+                        question: input,
+                        mode: followUpMode,
+                    })
                 });
 
                 const data = await response.json().catch(() => null);
@@ -319,7 +333,10 @@ async function processUserInput(input) {
                 // Emit an explicit completion status line so tests can detect
                 // that the follow-up pipeline has finished.
                 const completionMessage = (data.message && String(data.message)) || 'Follow-up answer completed.';
-                addAIMessage(completionMessage);
+                const grounding = typeof data.grounding_score === 'number'
+                    ? ` (Grounding score: ${data.grounding_score.toFixed(1)}/100)`
+                    : '';
+                addAIMessage(`${completionMessage}${grounding}`);
             } catch (err) {
                 removeTypingIndicator();
                 addAIMessage(`❌ Sorry, I couldn't process that follow-up: ${err.message}`);
@@ -434,6 +451,8 @@ async function confirmAndPlan() {
         const payload = {
             ...state.eventData,
             model_key: state.modelKey || 'basic',
+            planning_preferences: state.planningPreferences,
+            constraints: state.constraints,
         };
         const headers = await getJsonHeaders();
 
@@ -516,6 +535,20 @@ function startStreamingUpdates() {
                 state.currentStep = ConversationSteps.FOLLOW_UP;
                 return;
             }
+            if (message.type === 'needs_revision') {
+                eventSource.close();
+                currentStreamingMessageId = null;
+                const score = typeof message.quality_score === 'number'
+                    ? message.quality_score.toFixed(1)
+                    : 'n/a';
+                addAIMessage(
+                    `⚠️ The plan is available but flagged for revision (quality score: ${score}/100). ` +
+                    'Review the result and run a budget or risk follow-up to refine it.'
+                );
+                showDownloadOptions();
+                state.currentStep = ConversationSteps.FOLLOW_UP;
+                return;
+            }
         } catch (error) {
             console.error('Error parsing stream message:', error);
         }
@@ -545,6 +578,13 @@ function startStatusPolling() {
             if (data.status === 'completed') {
                 clearInterval(state.statusCheckInterval);
                 displayResults(data);
+            } else if (data.status === 'needs_revision') {
+                clearInterval(state.statusCheckInterval);
+                displayResults(data);
+                const score = typeof data.quality_score === 'number'
+                    ? data.quality_score.toFixed(1)
+                    : 'n/a';
+                addAIMessage(`⚠️ Plan needs revision (quality score: ${score}/100).`);
             } else if (data.status === 'failed') {
                 clearInterval(state.statusCheckInterval);
                 addAIMessage(`❌ Event planning failed: ${data.error}`);
@@ -1047,6 +1087,16 @@ function resetConversation() {
         taskId: null,
         statusCheckInterval: null,
         modelKey: preservedModelKey,
+        planningPreferences: {
+            risk_tolerance: 'medium',
+            quality_mode: 'high',
+            style: 'detailed',
+        },
+        constraints: {
+            accessibility: '',
+            must_include: [],
+            must_exclude: [],
+        },
         csrfToken: preservedCsrfToken,
     };
     if (state.statusCheckInterval) {
@@ -1092,6 +1142,26 @@ function escapeHtml(text) {
 
 function delay(ms) {
     return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+function detectFollowUpMode(input) {
+    const q = (input || '').toLowerCase();
+    if (
+        q.includes('budget') ||
+        q.includes('cost') ||
+        q.includes('reallocate') ||
+        q.includes('optimize')
+    ) {
+        return 're-optimize-budget';
+    }
+    if (
+        q.includes('risk') ||
+        q.includes('contingency') ||
+        q.includes('mitigation')
+    ) {
+        return 'risk-review';
+    }
+    return 'explain';
 }
 
 async function getCsrfToken() {

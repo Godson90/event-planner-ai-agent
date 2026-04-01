@@ -1,6 +1,6 @@
 # Planora AI - Web Interface
 
-A simple and elegant web interface for the Event Planner Crew AI system, powered by CrewAI and multiple intelligent agents working together to plan your perfect event.
+A production-oriented web interface for the Planora AI event planning system, powered by CrewAI and a staged, quality-gated planning pipeline.
 
 ## 🚀 Quick Start
 
@@ -39,27 +39,29 @@ A simple and elegant web interface for the Event Planner Crew AI system, powered
    - OpenAI: https://platform.openai.com/api-keys
    - Serper (free): https://serper.dev (for web search functionality)
 
-4. **Run the application**
+4. **Run database migrations**
+   ```bash
+   python3 -m flask db upgrade
+   ```
+
+5. **Run the application**
    ```bash
    python app.py
    ```
 
-5. **Open your browser**
+6. **Open your browser**
 
    Navigate to: `http://localhost:5000`
 
-6. **Login**
+7. **Create an account and login**
 
-   Default credentials:
-   - Username: `admin`
-   - Password: `admin123`
-
-   **Important**: Change the password in `.env` file for production use!
+   - Sign up at `/signup` with a strong password.
+   - For local admin access, seed an admin user in the database (no env master password bypass).
 
 ## 📋 Features
 
 ### Authentication
-- **Secure Login**: Simple authentication system to protect your event planning
+- **Secure Login**: Session-based authentication with CSRF protection and rate limiting
 - **Session Management**: Automatic logout and session handling
 
 ### Web Interface
@@ -68,6 +70,7 @@ A simple and elegant web interface for the Event Planner Crew AI system, powered
 - **Beautiful Results**: View formatted event plans with venue details
 - **Download Plans**: Export your event plan as Markdown
 - **Event History**: View all past events (saved for 30 days)
+- **Real-Time Source Cross-Checks**: Confidence scoring across critical fields (price, availability, schedule)
 - **Responsive Design**: Works on desktop, tablet, and mobile
 
 ### Event History
@@ -86,7 +89,7 @@ The system uses three specialized AI agents:
 
 ### Planning a New Event
 
-1. **Login** with your credentials (default: admin/admin123)
+1. **Login** with your account credentials.
 
 2. **Fill in the event details**:
    - **Event Topic**: Name of your event
@@ -125,21 +128,30 @@ Click the **"🚪 Logout"** button in the top navigation when done
 - **Backend**: Flask (Python web framework)
 - **Frontend**: Vanilla HTML, CSS, JavaScript (no frameworks)
 - **AI Engine**: CrewAI with OpenAI models
-- **Task Processing**: Asynchronous threading for non-blocking execution
-- **Storage**: JSON file-based history with automatic cleanup
+- **Task Processing**: Redis/RQ-backed asynchronous execution with local fallback for development
+- **Storage**: Database-backed event history and structured plan metadata
 - **Authentication**: Session-based with password hashing
 
 ### API Endpoints
 - `POST /api/login` - User authentication
 - `POST /api/logout` - End user session
 - `POST /api/signup` - Create a new user account
+- `GET /api/csrf-token` - Retrieve session CSRF token for state-changing requests
 - `POST /api/forgot-password` - Request a password reset link (no account enumeration)
 - `POST /api/reset-password` - Reset password using a one-time token
 - `POST /api/plan-event` - Submit event details and start planning (protected)
-- `GET /api/status/<task_id>` - Check planning progress (protected)
+- `GET /api/status/<task_id>` - Check planning progress, stage, and quality-gate telemetry (protected)
+- `GET /api/stream/<task_id>` - SSE stream of planning updates and terminal states (protected)
+- `POST /api/follow-up/<task_id>` - Grounded follow-up answers (`explain`, `re-optimize-budget`, `risk-review`) (protected)
+- `GET /api/event/<task_id>` - Get event plan output + structured plan JSON (protected)
 - `GET /api/download/<task_id>` - Download event plan (protected)
 - `GET /api/history` - Get list of past events (protected)
 - `GET /api/history/<task_id>` - Get specific event details (protected)
+
+### Stage-based Implementation Docs
+
+- Stage tracker: `docs/STAGED_IMPLEMENTATION.md`
+- Stage 1 API contract details: `docs/API_CONTRACT_STAGE1.md`
 
 ### Authentication API
 
@@ -212,7 +224,8 @@ SERPER_API_KEY=your-serper-key-here
 
 # Authentication (Required)
 SECRET_KEY=your-secret-key-change-in-production
-ADMIN_PASSWORD=admin123
+# ADMIN_PASSWORD is legacy and should not be used as an auth bypass
+# ADMIN_PASSWORD=change-me
 
 # Optional - customize AI model
 OPENAI_MODEL=gpt-4o-mini
@@ -229,6 +242,33 @@ USE_PERPLEXITY_MCP=false
 # Controls whether the GooglePlacesVenueSearchTool is initialized.
 # Valid truthy values: 1, true, yes, on (case-insensitive). Default: true when unset.
 USE_GOOGLE_PLACES=true
+
+# Optional - Authoritative real-time source integrations
+YELP_API_KEY=your-yelp-api-key
+TICKETMASTER_API_KEY=your-ticketmaster-api-key
+# GOOGLE_PLACES_API_KEY is reused for Google geocoding/places calls
+TRAVEL_ORIGIN_LOCATION=New York, NY
+
+# Optional - Travel intelligence (Amadeus production endpoint recommended)
+AMADEUS_CLIENT_ID=your-amadeus-client-id
+AMADEUS_CLIENT_SECRET=your-amadeus-client-secret
+AMADEUS_ORIGIN_IATA=JFK
+AMADEUS_BASE_URL=https://api.amadeus.com
+
+# Optional - Calendar intelligence
+GOOGLE_CALENDAR_API_KEY=your-google-calendar-api-key
+GOOGLE_CALENDAR_ID=your-public-calendar-id
+MICROSOFT_TENANT_ID=your-microsoft-tenant-id
+MICROSOFT_CLIENT_ID=your-microsoft-client-id
+MICROSOFT_CLIENT_SECRET=your-microsoft-client-secret
+MICROSOFT_CALENDAR_USER=calendar-user@yourcompany.com
+
+# Optional - Stage execution controls
+PLANNING_STAGE_TIMEOUT_SECONDS=300
+PLANNING_MAX_REVISIONS=2
+SOURCING_CACHE_TTL_SECONDS=1800
+PLANNING_QUALITY_LOW_WATERMARK=75
+REALTIME_SOURCE_ENFORCEMENT=true
 
 # Optional - Flask settings
 FLASK_ENV=development
@@ -254,6 +294,7 @@ These variables control production-hardening behaviour and should be reviewed be
 - `REDIS_TASK_BACKEND_ENABLED` (default: `true`): toggles Redis task backend and RQ enqueue path.
 - `STRUCTURED_SECURITY_LOGGING_ENABLED` (default: `true`): enables JSON-formatted security audit events.
 - `SECURITY_LOG_LEVEL` (default: `INFO`): log level for structured security logs.
+- Real-time integrations use strict error sanitization and never include raw secret-bearing exception payloads in API responses.
 
 The app also automatically applies common security headers (CSP, HSTS in production, X-Frame-Options, X-Content-Type-Options, Referrer-Policy) to all responses.
 
@@ -329,7 +370,6 @@ planner_no_mcp = EventPlanner(use_perplexity_mcp=False)
 
 **Security Note**:
 - Change `SECRET_KEY` to a random secure string in production
-- Change `ADMIN_PASSWORD` to a strong password
 - Never commit your `.env` file to version control
 
 ## 🐛 Troubleshooting

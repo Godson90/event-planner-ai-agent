@@ -5,6 +5,12 @@ info:
   description: |
     API for managing AI crews, workflows, runs, integrations, and authentication.
 
+    Note:
+    - This file primarily documents `/api/v1` workflow-builder APIs.
+    - Session-authenticated Event Planner endpoints under `/api/*` (for example
+      `/api/plan-event`, `/api/status/<task_id>`, `/api/follow-up/<task_id>`)
+      are documented in `docs/API_CONTRACT_STAGE1.md`.
+
 servers:
   - url: https://api.example.com/api/v1
 

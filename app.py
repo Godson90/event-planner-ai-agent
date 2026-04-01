@@ -13,6 +13,7 @@ import time
 import re
 import secrets
 import hmac
+import hashlib
 from urllib.parse import urlparse
 
 from flask import Flask, render_template, request, jsonify, send_from_directory, session, redirect, url_for, Response, stream_with_context, abort, has_request_context
@@ -77,6 +78,17 @@ from src.crews.event_planner.follow_up import (
     generate_multi_variant_follow_up_answers,
 )
 from src.tools.perplexity_mcp import PerplexityMCPVenueSearchTool
+from src.tools.realtime_intelligence import collect_realtime_intelligence
+from src.core.event_plan_v2 import (
+    build_event_plan_v2,
+    compute_grounding_score,
+    evaluate_quality_gates,
+    event_plan_to_dict,
+    normalize_constraints,
+    normalize_planning_preferences,
+    quality_eval_to_dict,
+    render_event_plan_markdown,
+)
 from src.utils.document_generator import generate_documents
 from src.utils.logger import LOGGER, security_log
 from src.utils.email_sender import send_email
@@ -235,6 +247,15 @@ FOLLOW_UP_MAX_ATTEMPTS = int(os.getenv('FOLLOW_UP_MAX_ATTEMPTS', '30'))
 FOLLOW_UP_WINDOW_SECONDS = int(os.getenv('FOLLOW_UP_WINDOW_SECONDS', str(60 * 15)))
 RUN_CREATE_MAX_ATTEMPTS = int(os.getenv('RUN_CREATE_MAX_ATTEMPTS', '30'))
 RUN_CREATE_WINDOW_SECONDS = int(os.getenv('RUN_CREATE_WINDOW_SECONDS', str(60 * 15)))
+
+# EventPlanV2 staged execution controls
+PLANNING_STAGE_TIMEOUT_SECONDS = int(os.getenv('PLANNING_STAGE_TIMEOUT_SECONDS', '300'))
+PLANNING_MAX_REVISIONS = int(os.getenv('PLANNING_MAX_REVISIONS', '2'))
+SOURCING_CACHE_TTL_SECONDS = int(os.getenv('SOURCING_CACHE_TTL_SECONDS', str(60 * 30)))
+PLANNING_QUALITY_LOW_WATERMARK = float(os.getenv('PLANNING_QUALITY_LOW_WATERMARK', '75'))
+
+# Local fallback cache for market sourcing artifacts when Redis is unavailable.
+_local_sourcing_cache: Dict[str, Dict[str, Any]] = {}
 
 
 def validate_task_id(task_id: str) -> bool:
@@ -656,6 +677,12 @@ def save_to_history(
     venue_data: Optional[Dict],
     user_id: int,
     tenant_id: Optional[int] = None,
+    *,
+    plan_json: Optional[Dict[str, Any]] = None,
+    quality_gates: Optional[Dict[str, Any]] = None,
+    quality_score: Optional[float] = None,
+    revision_count: int = 0,
+    last_stage: Optional[str] = None,
 ) -> None:
     """Save event to database, scoped to the active tenant.
     
@@ -726,6 +753,11 @@ def save_to_history(
             event_start_date=start_date,
             event_end_date=end_date,
             result=result,
+            plan_json=plan_json,
+            quality_gates=quality_gates,
+            quality_score=quality_score,
+            revision_count=revision_count,
+            last_stage=last_stage,
         )
         
         # Set venue data as JSON
@@ -800,6 +832,93 @@ def add_stream_message(task_id: str, content: str, message_type: str = 'status')
     )
 
 
+def _update_planning_stage(task_id: str, stage: str, message: str) -> None:
+    """Persist and stream stage transitions for EventPlanV2 execution."""
+    task_store.update_task(task_id, {'stage': stage, 'message': message})
+    add_stream_message(task_id, f'🧭 [{stage}] {message}', 'status')
+
+
+def _model_to_dict(model_obj: Any) -> Dict[str, Any]:
+    """Return pydantic model data for v1/v2."""
+    if hasattr(model_obj, 'model_dump'):
+        return model_obj.model_dump()
+    if hasattr(model_obj, 'dict'):
+        return model_obj.dict()
+    return {}
+
+
+def _sourcing_cache_key(event_details: Dict[str, Any]) -> str:
+    """Build a deterministic cache key for market sourcing artifacts."""
+    date_window = (
+        f"{event_details.get('event_start_date') or event_details.get('tentative_date')}::"
+        f"{event_details.get('event_end_date') or event_details.get('tentative_date')}"
+    )
+    attendees = int(event_details.get('expected_participants') or 0)
+    attendee_bucket = max((attendees // 25) * 25, 0)
+    raw_key = "|".join(
+        [
+            str(event_details.get('event_city') or '').strip().lower(),
+            str(event_details.get('venue_type') or '').strip().lower(),
+            date_window.strip().lower(),
+            str(attendee_bucket),
+        ]
+    )
+    digest = hashlib.sha256(raw_key.encode('utf-8')).hexdigest()
+    return f'planning:sourcing:{digest}'
+
+
+def _sourcing_cache_get(cache_key: str) -> Optional[Dict[str, Any]]:
+    """Read market sourcing artifact from Redis or local fallback cache."""
+    if redis_client is not None:
+        try:
+            raw = redis_client.get(cache_key)
+            if not raw:
+                return None
+            value = json.loads(raw)
+            if isinstance(value, dict):
+                return value
+            return None
+        except Exception:
+            return None
+
+    now = time.time()
+    record = _local_sourcing_cache.get(cache_key)
+    if not record:
+        return None
+    if float(record.get('expires_at', 0.0)) < now:
+        _local_sourcing_cache.pop(cache_key, None)
+        return None
+    payload = record.get('payload')
+    return payload if isinstance(payload, dict) else None
+
+
+def _sourcing_cache_set(cache_key: str, payload: Dict[str, Any]) -> None:
+    """Persist market sourcing artifact in Redis or local fallback cache."""
+    if redis_client is not None:
+        try:
+            redis_client.setex(cache_key, SOURCING_CACHE_TTL_SECONDS, json.dumps(payload))
+            return
+        except Exception:
+            pass
+
+    _local_sourcing_cache[cache_key] = {
+        'expires_at': time.time() + float(SOURCING_CACHE_TTL_SECONDS),
+        'payload': payload,
+    }
+
+
+def _run_crew_with_budgeted_timeout(crew, event_details: Dict[str, Any], timeout_seconds: int) -> str:
+    """Run CrewAI and enforce an execution-time budget."""
+    started = time.monotonic()
+    markdown = run_event_crew(crew, event_details, output_format='markdown')
+    elapsed = time.monotonic() - started
+    if elapsed > timeout_seconds:
+        raise TimeoutError(
+            f"Market sourcing stage exceeded timeout budget ({elapsed:.1f}s > {timeout_seconds}s)"
+        )
+    return markdown
+
+
 def execute_event_planning_task(
     task_id: str,
     event_details: Dict[str, Any],
@@ -815,126 +934,294 @@ def execute_event_planning_task(
         user_id: ID of the user who initiated this task
     """
     try:
-        task_store.update_task(task_id, {'status': 'running', 'message': 'Initializing AI agents...'})
-        add_stream_message(task_id, '🚀 Starting event planning process...', 'status')
-        logger.info(f"Task {task_id}: Starting event planning")
+        task_store.update_task(
+            task_id,
+            {
+                'status': 'running',
+                'stage': 'stage_a_requirements',
+                'revision_count': 0,
+                'quality_score': 0.0,
+                'quality_gates': {},
+                'message': 'Initializing staged planning pipeline...',
+            },
+        )
+        add_stream_message(task_id, '🚀 Starting staged event planning process...', 'status')
+        logger.info("Task %s: Starting staged EventPlanV2 pipeline", task_id)
 
-        # Initialize crew
-        task_store.update_task(task_id, {'message': 'AI agents finding venue and services...'})
-        add_stream_message(task_id, '🤖 Initializing AI agents...', 'status')
-        add_stream_message(task_id, '✅ Venue Location Specialist activated', 'status')
-        add_stream_message(task_id, '✅ Event Services Coordinator activated', 'status')
-        # Choose crew configuration based on optional model_key provided
+        # Normalize optional preference/constraint payloads with safe defaults.
+        preferences = normalize_planning_preferences(event_details.get('planning_preferences'))
+        constraints = normalize_constraints(event_details.get('constraints'))
+        event_details['planning_preferences'] = _model_to_dict(preferences)
+        event_details['constraints'] = _model_to_dict(constraints)
+
+        quality_mode = (event_details['planning_preferences'].get('quality_mode') or 'high').lower()
+        max_revisions = PLANNING_MAX_REVISIONS
+        if quality_mode == 'fast':
+            max_revisions = max(0, min(max_revisions, 1))
+        elif quality_mode == 'balanced':
+            max_revisions = max(1, max_revisions)
+
         model_key = (event_details.get('model_key') or 'basic') if isinstance(event_details, dict) else 'basic'
-        crew, agents, task_manager = initialize_crew(model_key)
+        cache_key = _sourcing_cache_key(event_details)
 
-        # Log tools configured for each agent to aid manual verification
-        try:
-            for agent in getattr(crew, 'agents', []) or []:
-                tools = getattr(agent, 'tools', []) or []
-                tool_names = [getattr(t, 'name', t.__class__.__name__) for t in tools]
-                role = getattr(agent, 'role', 'unknown')
-                logger.info("Agent '%s' initialized with tools: %s", role, tool_names)
-        except Exception as log_exc:
-            logger.warning("Failed to log agent tools for task %s: %s", task_id, log_exc)
+        revision_count = 0
+        failing_gates: set[str] = set()
+        markdown_result = ''
+        venue_data: Dict[str, Any] = {}
+        realtime_intelligence: Dict[str, Any] = {}
+        plan_json: Dict[str, Any] = {}
+        quality_gates: Dict[str, Any] = {}
+        quality_score = 0.0
+        status_value = 'completed'
+        plan_v2_obj = None
 
-        # Run crew workflow three times to produce three complete plan options.
-        task_store.update_task(task_id, {'message': 'Finding venue and service providers (multiple options)...'})
-        add_stream_message(task_id, f'📍 Searching for venues in {event_details.get("event_city", "your city")} (Option 1 of 3)...', 'status')
-        add_stream_message(task_id, f'🍽️ Finding catering and equipment providers (Option 1 of 3)...', 'status')
-        add_stream_message(task_id, '📞 Gathering contact information and pricing (Option 1 of 3)...', 'status')
+        while True:
+            _update_planning_stage(
+                task_id,
+                'stage_a_requirements',
+                'Normalizing event brief, hard constraints, and planning preferences.',
+            )
 
-        variant_markdowns: List[str] = []
-        num_variants = 3
+            # Stage B: Market sourcing with cache + timeout budget.
+            should_rerun_market = (
+                (revision_count == 0)
+                or ('evidence_integrity' in failing_gates)
+                or ('source_crosscheck_integrity' in failing_gates)
+            )
+            if should_rerun_market:
+                _update_planning_stage(
+                    task_id,
+                    'stage_b_market_sourcing',
+                    f"Sourcing venues/vendors and real-time signals for {event_details.get('event_city', 'target city')}.",
+                )
 
-        # We re-initialize the crew for each variant to avoid cross-run memory
-        # effects while still using the same logical configuration.
-        for idx in range(num_variants):
-            if idx > 0:
-                # Status updates for subsequent options
-                label = f'Option {idx + 1} of {num_variants}'
-                add_stream_message(task_id, f'🔁 Running additional event plan variant ({label})...', 'status')
+                cached = _sourcing_cache_get(cache_key) if revision_count == 0 else None
+                if cached:
+                    markdown_result = str(cached.get('markdown') or '')
+                    venue_data = cached.get('venue_data') if isinstance(cached.get('venue_data'), dict) else {}
+                    realtime_intelligence = (
+                        cached.get('realtime_intelligence')
+                        if isinstance(cached.get('realtime_intelligence'), dict)
+                        else {}
+                    )
+                    add_stream_message(task_id, '⚡ Reused cached sourcing data for faster validation.', 'status')
+                else:
+                    add_stream_message(task_id, '🤖 Running sourcing agents against current market data...', 'status')
+                    crew, agents, task_manager = initialize_crew(model_key)
 
-            crew_i, agents_i, task_manager_i = initialize_crew(model_key)
-            logger.info("Task %s: Running event planning variant %s/%s", task_id, idx + 1, num_variants)
-            md = run_event_crew(crew_i, event_details, output_format='markdown')
-            variant_markdowns.append(md.strip())
+                    # Log tools configured for each agent to aid traceability.
+                    try:
+                        for agent in getattr(crew, 'agents', []) or []:
+                            tools = getattr(agent, 'tools', []) or []
+                            tool_names = [getattr(t, 'name', t.__class__.__name__) for t in tools]
+                            role = getattr(agent, 'role', 'unknown')
+                            logger.info("Agent '%s' initialized with tools: %s", role, tool_names)
+                    except Exception as log_exc:
+                        logger.warning("Failed to log agent tools for task %s: %s", task_id, log_exc)
 
-        # Combine the three markdown variants into a single document with
-        # clear headings so history/downloads remain a single artifact.
-        combined_parts: List[str] = []
-        for idx, md in enumerate(variant_markdowns, start=1):
-            option_title = f"# Option {idx}\n"
-            combined_parts.append(option_title + "\n" + md)
-        markdown_result = "\n\n---\n\n".join(combined_parts)
+                    markdown_result = _run_crew_with_budgeted_timeout(
+                        crew,
+                        event_details,
+                        timeout_seconds=PLANNING_STAGE_TIMEOUT_SECONDS,
+                    ).strip()
+                    venue_data = load_venue_details('venue_details.json') or {}
+                    realtime_intelligence = collect_realtime_intelligence(event_details)
+                    _sourcing_cache_set(
+                        cache_key,
+                        {
+                            'markdown': markdown_result,
+                            'venue_data': venue_data,
+                            'realtime_intelligence': realtime_intelligence,
+                        },
+                    )
 
-        # Load venue details if available (from the last run); for now we
-        # expose a single venue_data blob alongside the combined plan.
-        add_stream_message(task_id, '📋 Compiling venue and service details...', 'status')
-        venue_data = load_venue_details('venue_details.json')
+                # Always recompute real-time signals on retries to avoid stale data,
+                # even when we reused cached markdown.
+                if revision_count > 0:
+                    realtime_intelligence = collect_realtime_intelligence(event_details)
 
-        # Convert individual variants to HTML and stream as a grouped
-        # multi-card layout that matches the follow-up multi-variant UI.
-        add_stream_message(task_id, '✍️ Preparing multi-option venue and service provider details...', 'status')
+                event_details['realtime_intelligence'] = realtime_intelligence
+                critical = (
+                    realtime_intelligence.get('critical_field_confidence')
+                    if isinstance(realtime_intelligence, dict)
+                    else {}
+                )
+                minimum_met = bool(
+                    isinstance(realtime_intelligence, dict)
+                    and realtime_intelligence.get('minimum_source_requirement_met')
+                )
+                add_stream_message(
+                    task_id,
+                    (
+                        "🛰️ Real-time source cross-check "
+                        + ("passed" if minimum_met else "needs more corroboration")
+                        + f" for critical fields (price/availability/schedule)."
+                    ),
+                    'status',
+                )
+                task_store.update_task(
+                    task_id,
+                    {
+                        'realtime_intelligence': realtime_intelligence,
+                        'source_crosscheck_ok': minimum_met,
+                        'source_crosscheck_fields': critical,
+                    },
+                )
+
+            _update_planning_stage(
+                task_id,
+                'stage_c_feasibility_budget',
+                'Applying feasibility and budget allocation checks.',
+            )
+            alternatives: List[Dict[str, Any]] = []
+            if int(event_details.get('budget') or 0) < 5000:
+                alternatives.append(
+                    {
+                        'summary': 'Lean budget variant with tighter scope and simplified services.',
+                        'tradeoff': 'Lower contingency and fewer premium vendor options.',
+                    }
+                )
+
+            plan_v2 = build_event_plan_v2(
+                event_details=event_details,
+                plan_markdown=markdown_result,
+                venue_data=venue_data,
+                alternatives=alternatives,
+            )
+            plan_v2_obj = plan_v2
+
+            _update_planning_stage(
+                task_id,
+                'stage_d_risk_operations',
+                'Generating timeline and risk controls for execution readiness.',
+            )
+
+            _update_planning_stage(
+                task_id,
+                'stage_e_quality_gate',
+                'Running quality gates (budget, evidence, constraints, completeness).',
+            )
+            quality_eval = evaluate_quality_gates(plan_v2, event_details)
+            quality_eval_data = quality_eval_to_dict(quality_eval)
+            quality_score = float(quality_eval_data.get('quality_score') or 0.0)
+            quality_gates = quality_eval_data.get('gates') if isinstance(quality_eval_data.get('gates'), dict) else {}
+            failing_gates = set(quality_eval_data.get('failing_gates') or [])
+
+            task_store.update_task(
+                task_id,
+                {
+                    'quality_gates': quality_gates,
+                    'quality_score': quality_score,
+                    'revision_count': revision_count,
+                    'realtime_intelligence': realtime_intelligence,
+                },
+            )
+
+            gates_passed = bool(quality_eval_data.get('passed'))
+            if gates_passed and quality_score >= PLANNING_QUALITY_LOW_WATERMARK:
+                plan_v2.quality_score = quality_score
+                plan_json = event_plan_to_dict(plan_v2)
+                break
+
+            if revision_count >= max_revisions:
+                status_value = 'needs_revision'
+                plan_v2.quality_score = quality_score
+                plan_json = event_plan_to_dict(plan_v2)
+                add_stream_message(
+                    task_id,
+                    '⚠️ Plan generated but still needs revision on one or more quality gates.',
+                    'status',
+                )
+                break
+
+            revision_count += 1
+            add_stream_message(
+                task_id,
+                (
+                    f"🔁 Quality gates failed ({', '.join(sorted(failing_gates)) or 'unspecified'}). "
+                    f"Retrying impacted stages (attempt {revision_count}/{max_revisions})."
+                ),
+                'status',
+            )
+
+        _update_planning_stage(
+            task_id,
+            'stage_f_final_compose',
+            'Composing client-ready markdown from structured EventPlanV2 output.',
+        )
+        if plan_v2_obj is None:
+            plan_v2_obj = build_event_plan_v2(
+                event_details=event_details,
+                plan_markdown=markdown_result,
+                venue_data=venue_data,
+                alternatives=plan_json.get('alternatives') if isinstance(plan_json, dict) else None,
+            )
+        plan_v2_obj.quality_score = quality_score
+        markdown_result = render_event_plan_markdown(plan_v2_obj)
+        # Preserve evaluated quality score and gates on the final JSON artifact.
+        if isinstance(plan_json, dict):
+            plan_json['quality_score'] = quality_score
 
         from src.utils.markdown_to_html import markdown_to_html
+        add_stream_message(task_id, markdown_to_html(markdown_result), 'content')
 
-        group_parts: List[str] = []
-        group_parts.append('<div class="multi-variant-group">')
-        for idx, md in enumerate(variant_markdowns, start=1):
-            label = f"Option {idx} – Complete event plan"
-            description = "Full event plan generated by the event-planning crew."
-            body_html = markdown_to_html(md)
-            card_html = (
-                '<div class="variant-card">'
-                '<div class="variant-header">'
-                f'<div class="variant-label">{label}</div>'
-                f'<div class="variant-description">{description}</div>'
-                '</div>'
-                f'<div class="variant-body">{body_html}</div>'
-                '</div>'
-            )
-            group_parts.append(card_html)
-        group_parts.append('</div>')
-
-        group_html = "".join(group_parts)
-        add_stream_message(task_id, group_html, 'content')
-
-        # Generate documents in DOCX format using the combined markdown
-        add_stream_message(task_id, '📄 Generating downloadable documents (all options)...', 'status')
+        add_stream_message(task_id, '📄 Generating downloadable document...', 'status')
         base_filename = f"event_plan_{task_id}"
         generated_files = generate_documents(
             content=markdown_result,
             base_filename=base_filename,
             formats=['docx'],
-            venue_data=venue_data
+            venue_data=venue_data,
         )
 
-        # Save to history (use markdown for storage). We must not rely on
-        # Flask's session proxy here, because this background thread does
-        # not run under a request context. Capture tenant_id from the
-        # current session before starting the thread and pass it
-        # explicitly instead.
+        # Save to history (thread-safe via explicit tenant_id).
         with app.app_context():
             if tenant_id is None:
                 task_info = task_store.get_task(task_id) or {}
                 tenant_id = task_info.get('tenant_id')
-            save_to_history(task_id, event_details, markdown_result, venue_data, user_id, tenant_id=tenant_id)
+            save_to_history(
+                task_id,
+                event_details,
+                markdown_result,
+                venue_data,
+                user_id,
+                tenant_id=tenant_id,
+                plan_json=plan_json,
+                quality_gates=quality_gates,
+                quality_score=quality_score,
+                revision_count=revision_count,
+                last_stage='stage_f_final_compose',
+            )
 
-        # Update task status
-        add_stream_message(task_id, '🎉 Event planning completed successfully!', 'status')
+        done_message = (
+            'Event planning completed successfully!'
+            if status_value == 'completed'
+            else 'Event plan produced with revision warnings.'
+        )
+        add_stream_message(task_id, f'🎉 {done_message}', 'status')
         task_store.update_task(
             task_id,
             {
-                'status': 'completed',
+                'status': status_value,
+                'stage': 'stage_f_final_compose',
                 'result': markdown_result,
                 'venue_data': venue_data,
+                'realtime_intelligence': realtime_intelligence,
+                'plan_json': plan_json,
+                'quality_gates': quality_gates,
+                'quality_score': quality_score,
+                'revision_count': revision_count,
                 'generated_files': generated_files,
-                'message': 'Event planning completed successfully!',
+                'message': done_message,
             },
         )
-
-        logger.info(f"Task {task_id}: Completed successfully")
+        logger.info(
+            "Task %s: finished with status=%s quality_score=%.1f revision_count=%s",
+            task_id,
+            status_value,
+            quality_score,
+            revision_count,
+        )
 
     except Exception as e:
         error_msg = str(e)
@@ -2647,12 +2934,49 @@ def get_event(task_id: str):
             logger.warning(f"Failed to convert markdown to HTML: {conv_error}. Using plain result.")
             html_result = result
 
+        plan_json = event.plan_json if isinstance(event.plan_json, dict) else None
+        if plan_json is None:
+            synthesized_details = {
+                'event_topic': event.event_topic,
+                'event_description': event.event_description or '',
+                'event_city': event.event_city or '',
+                'tentative_date': event.tentative_date.isoformat() if event.tentative_date else '',
+                'event_date_mode': event.event_date_mode or 'single',
+                'event_start_date': event.event_start_date.isoformat() if event.event_start_date else None,
+                'event_end_date': event.event_end_date.isoformat() if event.event_end_date else None,
+                'event_date_display': event.event_date_display(),
+                'expected_participants': event.expected_participants or 0,
+                'budget': event.budget or 0,
+                'venue_type': event.venue_type or '',
+                'constraints': {},
+                'planning_preferences': {'quality_mode': 'high', 'risk_tolerance': 'medium', 'style': 'detailed'},
+            }
+            fallback_plan = build_event_plan_v2(
+                event_details=synthesized_details,
+                plan_markdown=result,
+                venue_data=event.get_venue_data() or {},
+            )
+            plan_json = event_plan_to_dict(fallback_plan)
+
+        citations = plan_json.get('citations') if isinstance(plan_json.get('citations'), list) else []
+        assumptions = plan_json.get('assumptions') if isinstance(plan_json.get('assumptions'), list) else []
+        risk_register = plan_json.get('risk_register') if isinstance(plan_json.get('risk_register'), list) else []
+        realtime_intelligence = plan_json.get('realtime_intelligence') if isinstance(plan_json.get('realtime_intelligence'), dict) else {}
+
         # Return the result and venue_data for display
         return jsonify({
             'success': True,
             'result': html_result,
             'venue_data': event.get_venue_data() or {},
-            'task_id': task_id
+            'task_id': task_id,
+            'plan_json': plan_json,
+            'citations': citations,
+            'assumptions': assumptions,
+            'risk_register': risk_register,
+            'realtime_intelligence': realtime_intelligence,
+            'quality_gates': event.quality_gates or {},
+            'quality_score': event.quality_score,
+            'revision_count': event.revision_count,
         })
     except Exception as e:
         logger.error(f"Error loading event {task_id}: {e}", exc_info=True)
@@ -2678,6 +3002,9 @@ def plan_event():
             # "event_date_mode": "single" | "range",
             # "event_start_date": str (YYYY-MM-DD),
             # "event_end_date": str (YYYY-MM-DD)
+            # Optional quality and constraint controls:
+            # "planning_preferences": {"risk_tolerance": "...", "quality_mode": "...", "style": "..."},
+            # "constraints": {"accessibility": "...", "must_include": [...], "must_exclude": [...]}
         }
 
     If ``event_date_mode`` and a valid start/end range are provided, the
@@ -2688,6 +3015,8 @@ def plan_event():
     try:
         # Get event details from request
         event_details = request.get_json() or {}
+        if not isinstance(event_details, dict):
+            raise BadRequest("Invalid JSON payload")
 
         # Optional model/crew configuration key from the client. We do not
         # strictly validate it here; unknown values fall back to "basic" in
@@ -2695,6 +3024,11 @@ def plan_event():
         model_key = (event_details.get('model_key') or 'basic') if isinstance(event_details, dict) else 'basic'
         if isinstance(event_details, dict):
             event_details['model_key'] = model_key
+
+        preferences = normalize_planning_preferences(event_details.get('planning_preferences'))
+        constraints = normalize_constraints(event_details.get('constraints'))
+        event_details['planning_preferences'] = _model_to_dict(preferences)
+        event_details['constraints'] = _model_to_dict(constraints)
 
         if not event_details:
             raise BadRequest("No event details provided")
@@ -2784,6 +3118,10 @@ def plan_event():
         # Initialize task state in the distributed task store
         task_store.create_task(task_id, {
             'status': 'pending',
+            'stage': 'queued',
+            'quality_gates': {},
+            'quality_score': 0.0,
+            'revision_count': 0,
             'message': 'Task queued',
             'event_details': event_details,
             'created_at': datetime.now().isoformat(),
@@ -3175,6 +3513,33 @@ def _detect_mcp_search_scope(question: str) -> str | None:
     return None
 
 
+def _shape_follow_up_question(question: str, mode: str) -> str:
+    """Wrap follow-up prompt with mode-specific grounded instructions."""
+    mode_norm = (mode or 'explain').strip().lower()
+    if mode_norm == 're-optimize-budget':
+        return (
+            "Mode: re-optimize-budget.\n"
+            "Task: adjust only budget-related allocations and tradeoffs.\n"
+            "Constraints: keep all non-budget sections unchanged unless directly impacted by budget changes.\n"
+            "Do not invent new vendors or prices that are not grounded in the existing plan context.\n\n"
+            f"Question: {question}"
+        )
+    if mode_norm == 'risk-review':
+        return (
+            "Mode: risk-review.\n"
+            "Task: analyze and improve risk register, mitigation actions, and contingency sequencing.\n"
+            "Constraints: stay grounded in existing event details and vendor assumptions.\n"
+            "Do not introduce unverified external facts.\n\n"
+            f"Question: {question}"
+        )
+    return (
+        "Mode: explain.\n"
+        "Task: clarify and explain the existing plan for the requested audience.\n"
+        "Constraints: stay grounded in the provided plan and do not fabricate missing facts.\n\n"
+        f"Question: {question}"
+    )
+
+
 @app.route('/api/follow-up/<task_id>', methods=['POST'])
 @login_required
 @csrf_protect
@@ -3215,8 +3580,14 @@ def follow_up(task_id: str):
 
     data = request.get_json() or {}
     question = (data.get('question') or '').strip()
+    mode = (data.get('mode') or 'explain').strip().lower()
+    allowed_modes = {'explain', 're-optimize-budget', 'risk-review'}
+    if mode not in allowed_modes:
+        return jsonify({'success': False, 'error': 'Invalid mode'}), 400
+
     if not question:
         return jsonify({'success': False, 'error': 'Question is required'}), 400
+    shaped_question = _shape_follow_up_question(question, mode)
 
     # Ensure we have a completed task and base context
     event_for_hydration: Event | None = None
@@ -3235,6 +3606,10 @@ def follow_up(task_id: str):
             'message': 'Event planning completed successfully!',
             'result': event_for_hydration.result or '',
             'venue_data': event_for_hydration.get_venue_data() or {},
+            'plan_json': event_for_hydration.plan_json or {},
+            'quality_gates': event_for_hydration.quality_gates or {},
+            'quality_score': event_for_hydration.quality_score or 0.0,
+            'revision_count': event_for_hydration.revision_count or 0,
             'messages': [],
             'user_id': user_id,
             'tenant_id': tenant_id,
@@ -3260,7 +3635,7 @@ def follow_up(task_id: str):
         }
         task_store.create_task(task_id, task_info)
 
-    if task_info.get('status') != 'completed':
+    if task_info.get('status') not in {'completed', 'needs_revision'}:
         return jsonify({
             'success': False,
             'error': 'Initial event planning is not completed yet',
@@ -3292,7 +3667,7 @@ def follow_up(task_id: str):
         env_use_mcp = os.getenv('USE_PERPLEXITY_MCP')
         use_mcp = env_use_mcp and env_use_mcp.lower() in ("1", "true", "yes", "on")
         if use_mcp:
-            scope = _detect_mcp_search_scope(question)
+            scope = _detect_mcp_search_scope(shaped_question)
 
         # Decide answer generation strategy. For now, multi-variant responses
         # are only generated via the OpenAI follow-up helper; the Perplexity MCP
@@ -3338,7 +3713,7 @@ def follow_up(task_id: str):
                 variant_answers = generate_multi_variant_follow_up_answers(
                     event_markdown=markdown_result,
                     venue_data=venue_data,
-                    question=question,
+                    question=shaped_question,
                     history=history,
                     event_details=event_details,
                 )
@@ -3348,7 +3723,7 @@ def follow_up(task_id: str):
             variant_answers = generate_multi_variant_follow_up_answers(
                 event_markdown=markdown_result,
                 venue_data=venue_data,
-                question=question,
+                question=shaped_question,
                 history=history,
                 event_details=event_details,
             )
@@ -3408,6 +3783,11 @@ def follow_up(task_id: str):
         # Return the multi-variant payload as JSON so non-SSE clients (and the
         # frontend) can render the follow-up response directly.
         primary = variant_payloads[0]
+        grounding_score = compute_grounding_score(
+            primary.get('answer_markdown') or '',
+            plan_json=task_info.get('plan_json') if isinstance(task_info.get('plan_json'), dict) else None,
+            event_details=event_details if isinstance(event_details, dict) else None,
+        )
         return jsonify(
             {
                 'success': True,
@@ -3417,6 +3797,8 @@ def follow_up(task_id: str):
                 # New structured variants array for multi-option UIs
                 'variants': variant_payloads,
                 'status': 'completed',
+                'mode': mode,
+                'grounding_score': grounding_score,
                 'message': 'Follow-up answer completed.',
             }
         )
@@ -3437,7 +3819,7 @@ def get_status(task_id: str):
         task_id: Unique task identifier
 
     Returns:
-        JSON with task status, result (if completed), or error
+        JSON with task status, stage telemetry, quality gates, and result.
     """
     if not validate_task_id(task_id):
         return jsonify({
@@ -3460,9 +3842,19 @@ def get_status(task_id: str):
             }), 404
         task_info = {
             'status': 'completed',
+            'stage': event.last_stage or 'stage_f_final_compose',
             'message': 'Event planning completed successfully!',
             'result': event.result or '',
             'venue_data': event.get_venue_data() or {},
+            'plan_json': event.plan_json or {},
+            'realtime_intelligence': (
+                (event.plan_json or {}).get('realtime_intelligence')
+                if isinstance(event.plan_json, dict)
+                else {}
+            ) or {},
+            'quality_gates': event.quality_gates or {},
+            'quality_score': event.quality_score or 0.0,
+            'revision_count': event.revision_count or 0,
         }
     elif task_info.get('user_id') not in (None, user_id):
         return jsonify({'success': False, 'error': 'Task not found'}), 404
@@ -3475,12 +3867,18 @@ def get_status(task_id: str):
         'success': True,
         'task_id': task_id,
         'status': status,
+        'stage': task_info.get('stage'),
+        'quality_gates': task_info.get('quality_gates') or {},
+        'quality_score': task_info.get('quality_score', 0.0),
+        'revision_count': int(task_info.get('revision_count') or 0),
+        'realtime_intelligence': task_info.get('realtime_intelligence') or {},
         'message': task_info.get('message', '')
     }
 
-    if status == 'completed':
+    if status in {'completed', 'needs_revision'}:
         response['result'] = task_info.get('result', '')
         response['venue_data'] = task_info.get('venue_data')
+        response['plan_json'] = task_info.get('plan_json') or {}
         response['output_file'] = task_info.get('output_file')
     elif status == 'failed':
         response['error'] = task_info.get('error', 'Unknown error')
@@ -3517,7 +3915,7 @@ def download_result(task_id: str):
 
     task_info = task_store.get_task(task_id)
     if task_info is not None and task_info.get('user_id') in (None, user_id) and task_info.get('tenant_id') in (None, tenant_id):
-        if task_info.get('status') != 'completed':
+        if task_info.get('status') not in {'completed', 'needs_revision'}:
             return jsonify({'error': 'Task not completed yet'}), 400
 
         markdown_result = task_info.get('result') or ''
@@ -3639,6 +4037,9 @@ def stream_updates(task_id: str):
             status = current.get('status')
             if status == 'completed':
                 yield f"data: {json.dumps({'type': 'complete', 'task_id': task_id})}\n\n"
+                break
+            if status == 'needs_revision':
+                yield f"data: {json.dumps({'type': 'needs_revision', 'task_id': task_id, 'quality_gates': current.get('quality_gates') or {}, 'quality_score': current.get('quality_score', 0.0)})}\n\n"
                 break
             if status == 'failed':
                 yield f"data: {json.dumps({'type': 'error', 'content': current.get('error', 'Unknown error')})}\n\n"
