@@ -269,6 +269,11 @@ PLANNING_MAX_REVISIONS=2
 SOURCING_CACHE_TTL_SECONDS=1800
 PLANNING_QUALITY_LOW_WATERMARK=75
 REALTIME_SOURCE_ENFORCEMENT=true
+SOURCE_FRESHNESS_ENFORCEMENT=true
+REALTIME_SOURCE_FRESHNESS_SECONDS=1800
+CITATION_SOURCE_ALLOWLIST_ENFORCED=true
+# Optional: extend trusted citation domains
+# CITATION_ALLOWLIST_DOMAINS=yourdomain.com,partnerdomain.com
 
 # Optional - Flask settings
 FLASK_ENV=development
@@ -295,6 +300,10 @@ These variables control production-hardening behaviour and should be reviewed be
 - `STRUCTURED_SECURITY_LOGGING_ENABLED` (default: `true`): enables JSON-formatted security audit events.
 - `SECURITY_LOG_LEVEL` (default: `INFO`): log level for structured security logs.
 - Real-time integrations use strict error sanitization and never include raw secret-bearing exception payloads in API responses.
+- `SOURCE_FRESHNESS_ENFORCEMENT` (default: `true`): fails quality gates when successful source snapshots are stale.
+- `REALTIME_SOURCE_FRESHNESS_SECONDS` (default: `1800`): global freshness TTL for source snapshots (source-specific stricter defaults may apply).
+- `CITATION_SOURCE_ALLOWLIST_ENFORCED` (default: `true`): rejects plans with citation URLs outside trusted domains.
+- `CITATION_ALLOWLIST_DOMAINS` (optional): comma-separated additional trusted domains for citation integrity checks.
 
 The app also automatically applies common security headers (CSP, HSTS in production, X-Frame-Options, X-Content-Type-Options, Referrer-Policy) to all responses.
 

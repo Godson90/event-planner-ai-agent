@@ -69,7 +69,9 @@ Returns staged execution progress.
   "stage": "stage_e_quality_gate",
   "quality_gates": {
     "budget_integrity": { "passed": true, "message": "..." },
-    "evidence_integrity": { "passed": false, "message": "..." }
+    "evidence_integrity": { "passed": false, "message": "..." },
+    "source_freshness_integrity": { "passed": true, "message": "..." },
+    "citation_source_integrity": { "passed": true, "message": "..." }
   },
   "quality_score": 82.5,
   "revision_count": 1,
@@ -78,7 +80,7 @@ Returns staged execution progress.
 }
 ```
 
-`realtime_intelligence.sources` may include authoritative travel and calendar providers (for example Google Distance Matrix, Amadeus, Google Calendar, Microsoft Graph) when configured.
+`realtime_intelligence.sources` may include authoritative travel and calendar providers (for example Google Distance Matrix, Amadeus, Google Calendar, Microsoft Graph) when configured. The payload also includes `freshness` (TTL evaluation) and `snapshot_integrity` (SHA-256 hashes for source snapshots).
 
 Terminal `status` values include:
 1. `completed`

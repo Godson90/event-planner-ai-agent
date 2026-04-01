@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 import os
 import re
@@ -25,6 +26,18 @@ logger = LOGGER
 
 
 TIMEOUT_SECONDS = 10
+DEFAULT_SOURCE_FRESHNESS_SECONDS = 1800
+SOURCE_TTL_DEFAULTS: Dict[str, int] = {
+    "google_places": 3600,
+    "yelp_places": 3600,
+    "nws_weather": 7200,
+    "ticketmaster_discovery": 1800,
+    "google_routes": 900,
+    "google_calendar": 900,
+    "microsoft_graph_calendar": 900,
+    "amadeus_travel": 1800,
+    "perplexity_mcp": 1800,
+}
 SENSITIVE_QUERY_KEYS = {
     "key",
     "apikey",
@@ -96,6 +109,101 @@ def _price_level_from_amount(amount: float) -> float:
     if amount < 1300:
         return 3.0
     return 4.0
+
+
+def _parse_iso_datetime(value: Any) -> Optional[datetime]:
+    if not value:
+        return None
+    raw = str(value).strip()
+    if not raw:
+        return None
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(raw)
+    except Exception:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _source_ttl_seconds(source_id: str) -> int:
+    if not source_id:
+        return DEFAULT_SOURCE_FRESHNESS_SECONDS
+    env_key = "REALTIME_SOURCE_TTL_" + re.sub(r"[^A-Za-z0-9]+", "_", source_id).upper()
+    env_override = _as_int(os.getenv(env_key), 0)
+    if env_override > 0:
+        return env_override
+    default_override = _as_int(os.getenv("REALTIME_SOURCE_FRESHNESS_SECONDS"), 0)
+    baseline = default_override if default_override > 0 else DEFAULT_SOURCE_FRESHNESS_SECONDS
+    source_specific = SOURCE_TTL_DEFAULTS.get(source_id)
+    if source_specific is None:
+        return baseline
+    # Honor stricter source-specific default unless deployment chooses tighter global baseline.
+    return min(source_specific, baseline)
+
+
+def _sha256_json(payload: Dict[str, Any]) -> str:
+    blob = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+    return hashlib.sha256(blob).hexdigest()
+
+
+def evaluate_source_freshness(
+    sources: List[Dict[str, Any]],
+    *,
+    now: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """Evaluate whether successful sources satisfy freshness TTL policy."""
+    if isinstance(now, datetime):
+        if now.tzinfo is None:
+            now_dt = now.replace(tzinfo=timezone.utc)
+        else:
+            now_dt = now.astimezone(timezone.utc)
+    else:
+        now_dt = datetime.now(timezone.utc)
+
+    stale_sources: List[str] = []
+    source_ages: Dict[str, Optional[int]] = {}
+    source_ttls: Dict[str, int] = {}
+    evaluated = 0
+
+    for source in sources:
+        if not isinstance(source, dict):
+            continue
+        source_id = str(source.get("id") or "unknown")
+        status = str(source.get("status") or "").strip().lower()
+        ttl_seconds = _source_ttl_seconds(source_id)
+        source_ttls[source_id] = ttl_seconds
+
+        retrieved_at = _parse_iso_datetime(source.get("retrieved_at"))
+        age_seconds: Optional[int] = None
+        stale = False
+        if retrieved_at is not None:
+            age_seconds = max(0, int((now_dt - retrieved_at).total_seconds()))
+
+        if status == "ok":
+            evaluated += 1
+            if retrieved_at is None:
+                stale = True
+            elif age_seconds is not None and age_seconds > ttl_seconds:
+                stale = True
+            if stale:
+                stale_sources.append(source_id)
+
+        source_ages[source_id] = age_seconds
+        source["age_seconds"] = age_seconds
+        source["ttl_seconds"] = ttl_seconds
+        source["stale"] = stale if status == "ok" else None
+
+    return {
+        "all_sources_fresh": len(stale_sources) == 0,
+        "evaluated_sources": evaluated,
+        "stale_sources": stale_sources,
+        "source_ages_seconds": source_ages,
+        "source_ttl_seconds": source_ttls,
+        "evaluated_at": now_dt.isoformat(),
+    }
 
 
 def _as_int(value: Any, default: int = 0) -> int:
@@ -963,6 +1071,29 @@ def collect_realtime_intelligence(event_details: Dict[str, Any]) -> Dict[str, An
         all_sources.append(source)
         observations.extend(obs)
 
+    freshness = evaluate_source_freshness(all_sources)
+
+    signed_at = _now_iso()
+    source_hashes: Dict[str, str] = {}
+    for index, source in enumerate(all_sources):
+        source_id = str(source.get("id") or f"source_{index}")
+        source_payload = {
+            key: value
+            for key, value in source.items()
+            if key not in {"snapshot_hash", "snapshot_signed_at"}
+        }
+        digest = _sha256_json(source_payload)
+        source["snapshot_hash"] = digest
+        source["snapshot_signed_at"] = signed_at
+        source_hashes[source_id] = digest
+
+    bundle_hash = _sha256_json(
+        {
+            "generated_at": signed_at,
+            "source_hashes": source_hashes,
+        }
+    )
+
     confidence_payload = evaluate_critical_field_confidence(observations)
     critical = confidence_payload.get("critical_field_confidence", {})
     minimum_met = bool(confidence_payload.get("minimum_source_requirement_met"))
@@ -982,8 +1113,15 @@ def collect_realtime_intelligence(event_details: Dict[str, Any]) -> Dict[str, An
     return {
         "generated_at": _now_iso(),
         "sources": all_sources,
+        "freshness": freshness,
         "critical_field_confidence": critical,
         "minimum_source_requirement_met": minimum_met,
+        "snapshot_integrity": {
+            "algorithm": "sha256",
+            "bundle_hash": bundle_hash,
+            "signed_at": signed_at,
+            "source_hashes": source_hashes,
+        },
         "recommendations": recommendations,
         "security_posture": {
             "authoritative_first": True,

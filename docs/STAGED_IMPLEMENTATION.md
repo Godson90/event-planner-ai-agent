@@ -75,6 +75,9 @@ Security controls are mandatory acceptance criteria for every stage.
 6. Included real-time intelligence payloads in planning task state and API responses.
 7. Added unit tests for source-crosscheck confirmation logic.
 8. Added sanitized error reporting in source collectors to avoid leaking secret-bearing request details.
+9. Added freshness TTL enforcement gate (`source_freshness_integrity`) based on per-source timestamps.
+10. Added citation domain allowlist gate (`citation_source_integrity`) to block untrusted provenance links.
+11. Added tamper-evident source snapshot hashing (`sha256`) for source payload auditability.
 
 ### Security priorities
 1. Reject untrusted sources by domain allowlist for critical pricing claims.

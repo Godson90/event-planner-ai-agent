@@ -987,6 +987,8 @@ def execute_event_planning_task(
                 (revision_count == 0)
                 or ('evidence_integrity' in failing_gates)
                 or ('source_crosscheck_integrity' in failing_gates)
+                or ('source_freshness_integrity' in failing_gates)
+                or ('citation_source_integrity' in failing_gates)
             )
             if should_rerun_market:
                 _update_planning_stage(

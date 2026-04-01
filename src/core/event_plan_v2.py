@@ -10,8 +10,73 @@ from datetime import datetime, timezone
 import os
 import re
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
 
 from pydantic import BaseModel, Field
+
+
+DEFAULT_CITATION_ALLOWLIST_DOMAINS = {
+    "google.com",
+    "maps.google.com",
+    "developers.google.com",
+    "yelp.com",
+    "api.weather.gov",
+    "weather.gov",
+    "ticketmaster.com",
+    "app.ticketmaster.com",
+    "amadeus.com",
+    "developers.amadeus.com",
+    "microsoft.com",
+    "learn.microsoft.com",
+    "graph.microsoft.com",
+}
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    return str(value).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _normalize_host(value: str) -> str:
+    host = str(value or "").strip().lower()
+    host = host.removeprefix("http://").removeprefix("https://")
+    host = host.split("/", 1)[0]
+    return host.lstrip(".")
+
+
+def _citation_allowlist_domains() -> set[str]:
+    allowed = {d for d in DEFAULT_CITATION_ALLOWLIST_DOMAINS if d}
+    raw = os.getenv("CITATION_ALLOWLIST_DOMAINS", "")
+    if raw.strip():
+        extras = {_normalize_host(item) for item in raw.split(",")}
+        allowed.update({d for d in extras if d})
+    return allowed
+
+
+def _is_allowed_domain(host: str, allowed_domains: set[str]) -> bool:
+    normalized = _normalize_host(host)
+    if not normalized:
+        return False
+    return any(normalized == domain or normalized.endswith(f".{domain}") for domain in allowed_domains)
+
+
+def _parse_iso_datetime(value: Any) -> Optional[datetime]:
+    if value is None:
+        return None
+    raw = str(value).strip()
+    if not raw:
+        return None
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+    except Exception:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
 
 
 class PlanningPreferences(BaseModel):
@@ -510,6 +575,74 @@ def evaluate_quality_gates(plan: EventPlanV2, event_details: Dict[str, Any]) -> 
                 else "Cross-source confirmation policy is disabled by configuration."
             )
         ),
+    }
+
+    enforce_freshness = _env_bool("SOURCE_FRESHNESS_ENFORCEMENT", True)
+    freshness_payload = realtime.get("freshness") if isinstance(realtime, dict) else {}
+    stale_sources: List[str] = []
+    if isinstance(realtime, dict):
+        for source in realtime.get("sources", []):
+            if not isinstance(source, dict):
+                continue
+            if str(source.get("status") or "").strip().lower() != "ok":
+                continue
+            source_id = str(source.get("id") or "unknown")
+            ttl = _safe_int(source.get("ttl_seconds"), 0)
+            if ttl <= 0 and isinstance(freshness_payload, dict):
+                ttl = _safe_int((freshness_payload.get("source_ttl_seconds") or {}).get(source_id), 0)
+            if ttl <= 0:
+                ttl = _safe_int(os.getenv("REALTIME_SOURCE_FRESHNESS_SECONDS"), 1800)
+
+            retrieved = _parse_iso_datetime(source.get("retrieved_at"))
+            if retrieved is None:
+                stale_sources.append(source_id)
+                continue
+
+            age_seconds = int((datetime.now(timezone.utc) - retrieved).total_seconds())
+            if age_seconds > ttl:
+                stale_sources.append(source_id)
+
+    freshness_ok = len(stale_sources) == 0
+    gates["source_freshness_integrity"] = {
+        "passed": (freshness_ok if enforce_freshness else True),
+        "message": (
+            "All successful real-time sources are within freshness TTL."
+            if freshness_ok
+            else f"Stale source snapshots detected: {', '.join(sorted(set(stale_sources)))}."
+        )
+        if enforce_freshness
+        else "Source freshness enforcement is disabled by configuration.",
+    }
+
+    enforce_citation_allowlist = _env_bool("CITATION_SOURCE_ALLOWLIST_ENFORCED", True)
+    allowlist_domains = _citation_allowlist_domains()
+    disallowed_citations: List[str] = []
+    for citation in plan.citations:
+        url = str(citation.url or "").strip()
+        if not url:
+            disallowed_citations.append("<empty>")
+            continue
+        if url.startswith("internal://"):
+            continue
+        parsed = urlparse(url)
+        if parsed.scheme not in {"http", "https"}:
+            disallowed_citations.append(url)
+            continue
+        hostname = parsed.hostname or ""
+        if not _is_allowed_domain(hostname, allowlist_domains):
+            disallowed_citations.append(url)
+
+    citation_ok = len(disallowed_citations) == 0
+    sample_disallowed = ", ".join(disallowed_citations[:3])
+    gates["citation_source_integrity"] = {
+        "passed": (citation_ok if enforce_citation_allowlist else True),
+        "message": (
+            "Citation URLs satisfy source allowlist policy."
+            if citation_ok
+            else f"Disallowed citation source(s) detected: {sample_disallowed}"
+        )
+        if enforce_citation_allowlist
+        else "Citation source allowlist enforcement is disabled by configuration.",
     }
 
     failing = [name for name, result in gates.items() if not result.get("passed")]
