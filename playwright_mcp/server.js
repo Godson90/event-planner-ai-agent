@@ -34,15 +34,35 @@ async function handleCommand(msg) {
     if (!selector) {
       return { ok: false, error: 'selector is required' };
     }
+
+    // Fill the input field
     await page.fill(selector, text ?? '');
-    if (submitSelector) {
-      await page.click(submitSelector);
-      try {
-        await page.waitForLoadState('networkidle');
-      } catch (e) {
-        // ignore timing issues
-      }
+
+    // Explicitly fire an input event so any listeners (e.g., enabling the
+    // disabled send button) are triggered, even if Playwright's fill
+    // implementation changes.
+    try {
+      await page.dispatchEvent(selector, 'input');
+    } catch (e) {
+      // If dispatching the event fails, continue; most flows will still work.
     }
+
+    if (submitSelector) {
+      // Wait until the submit button is enabled/clickable, mirroring the
+      // Selenium helper in tests that waits for send_btn.is_enabled().
+      try {
+        await page.waitForSelector(`${submitSelector}:not([disabled])`, { timeout: 10000 });
+      } catch (e) {
+        // If the button never becomes enabled, fall through and let the click
+        // either succeed (if clickable) or raise an error that will be
+        // returned to the Python side.
+      }
+
+      await page.click(submitSelector);
+      // Give the client-side UI a brief moment to render the next message.
+      await page.waitForTimeout(500);
+    }
+
     const title = await page.title();
     return { ok: true, url: page.url(), title };
   }

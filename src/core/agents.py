@@ -14,6 +14,7 @@ from config.settings import config
 from src.tools.custom_search import CustomSerperTool
 from src.tools.google_places import GooglePlacesVenueSearchTool
 from src.tools.perplexity_mcp import PerplexityMCPVenueSearchTool
+from src.tools.resilient_venue_search import ResilientVenueSearchTool
 
 
 class Agents:
@@ -94,7 +95,15 @@ class Agents:
             print("Please set SERPER_API_KEY in your .env file")
             self.search_tool = None
 
-        # Perplexity MCP-based venue & vendor discovery (preferred, optional)
+        # Resilient venue search tool (preferred entrypoint for venue discovery)
+        self.resilient_venue_search_tool: Optional[BaseTool] = None
+        try:
+            self.resilient_venue_search_tool = ResilientVenueSearchTool()
+        except Exception as e:
+            print(f"Warning: ResilientVenueSearchTool initialization failed: {e}")
+            self.resilient_venue_search_tool = None
+
+        # Perplexity MCP-based venue & vendor discovery (optional, still exposed)
         self.venue_search_tool = None
         if self.use_perplexity_mcp:
             try:
@@ -181,10 +190,13 @@ class Agents:
         """Create Venue Coordinator agent with search and scraping tools."""
         tools = [self.scrape_website_tool]
 
-        # Prefer Perplexity MCP venue search when available
+        # Prefer resilient venue search as the primary entrypoint
+        if self.resilient_venue_search_tool:
+            tools.insert(0, self.resilient_venue_search_tool)
+        # Still expose Perplexity MCP and Google Places separately so the
+        # agent can reason about them when needed.
         if self.venue_search_tool:
             tools.insert(0, self.venue_search_tool)
-        # Allow Google Places as an additional option if configured
         if self.google_places_tool:
             tools.insert(0, self.google_places_tool)
         if self.search_tool:
@@ -200,7 +212,10 @@ class Agents:
         """Create Logistics Manager agent with search and scraping tools."""
         tools = [self.scrape_website_tool]
 
-        # Let logistics also see venue options when reasoning about budget
+        # Let logistics also see venue options when reasoning about budget.
+        # Prefer the resilient tool, but still expose others.
+        if self.resilient_venue_search_tool:
+            tools.insert(0, self.resilient_venue_search_tool)
         if self.venue_search_tool:
             tools.insert(0, self.venue_search_tool)
         if self.google_places_tool:

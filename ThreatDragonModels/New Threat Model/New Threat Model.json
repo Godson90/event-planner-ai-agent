@@ -1,0 +1,18 @@
+{
+  "version": "2.6.2",
+  "release_version": "001",
+  "released_at": "2026-11-30",
+  "summary": {
+    "title": "New Threat Model",
+    "owner": "Gabriel Adeola",
+    "description": "",
+    "id": 0
+  },
+  "detail": {
+    "contributors": [],
+    "diagrams": [],
+    "diagramTop": 0,
+    "reviewer": "Godosn",
+    "threatTop": 0
+  }
+}

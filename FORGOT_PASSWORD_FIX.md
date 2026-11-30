@@ -110,7 +110,7 @@ INFO /api/forgot-password: Request received from IP 127.0.0.1
 INFO /api/forgot-password: Rate limit check passed for IP 127.0.0.1 (count: 0)
 INFO /api/forgot-password: Email thread started for user@example.com
 INFO /api/forgot-password: Returning success response (rate-limited: False)
-INFO Email successfully sent to user@example.com with subject 'Reset your Event Planner AI password'
+INFO Email successfully sent to user@example.com with subject 'Reset your Planora AI password'
 ```
 
 ### Error Scenarios

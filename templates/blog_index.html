@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Planora AI Blog</title>
+    <style>
+        *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, system-ui, "Segoe UI", Roboto, sans-serif;
+            background: radial-gradient(circle at top, #111827 0, #020617 45%, #000 100%);
+            color: #E5E7EB;
+            min-height: 100vh;
+            display: flex;
+            flex-direction: column;
+        }
+        a { color: inherit; text-decoration: none; }
+        header {
+            position: sticky;
+            top: 0;
+            z-index: 10;
+            backdrop-filter: blur(16px);
+            background: linear-gradient(to bottom, rgba(15,23,42,0.95), rgba(15,23,42,0.85), transparent);
+            border-bottom: 1px solid rgba(148,163,184,0.35);
+        }
+        .nav-inner {
+            max-width: 900px;
+            margin: 0 auto;
+            padding: 14px 18px;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+        }
+        .brand { display: inline-flex; align-items: center; gap: 8px; }
+        .brand-logo {
+            width: 24px; height: 24px; border-radius: 6px;
+            background: radial-gradient(circle at 30% 0, #FFFFFF 0, #FB7185 12%, #1D4ED8 48%, #0EA5E9 100%);
+            display: inline-flex; align-items: center; justify-content: center;
+            font-size: 0.9rem; font-weight: 700; color: #020617;
+        }
+        .brand-text { display: flex; flex-direction: column; }
+        .brand-text strong { font-size: 0.95rem; color: #F9FAFB; }
+        .brand-text span { font-size: 0.7rem; color: #9CA3AF; }
+        .nav-links { display: flex; gap: 14px; font-size: 0.85rem; color: #9CA3AF; }
+        .nav-links a { padding: 4px 0; }
+        .nav-links a:hover { color: #E5E7EB; }
+        .nav-auth { display: flex; gap: 10px; align-items: center; font-size: 0.85rem; }
+        .link-muted { color: #9CA3AF; }
+        .link-muted:hover { color: #E5E7EB; }
+        .btn-primary {
+            padding: 8px 14px; border-radius: 999px; border: none;
+            background: linear-gradient(135deg, #4F46E5 0%, #6366F1 40%, #0EA5E9 100%);
+            color: #F9FAFB; font-weight: 600; font-size: 0.85rem;
+            box-shadow: 0 10px 28px rgba(37,99,235,0.55);
+            cursor: pointer;
+        }
+        .btn-primary:hover { opacity: 0.95; }
+        main {
+            max-width: 900px;
+            margin: 0 auto;
+            padding: 24px 18px 40px;
+            flex: 1;
+        }
+        .page-header { margin-bottom: 18px; }
+        .page-kicker {
+            font-size: 0.75rem; letter-spacing: 0.18em; text-transform: uppercase;
+            color: #9CA3AF; margin-bottom: 4px;
+        }
+        .page-title { font-size: 1.5rem; color: #F9FAFB; margin-bottom: 6px; }
+        .page-subtitle { font-size: 0.9rem; color: #9CA3AF; }
+        .posts-list { margin-top: 18px; display: flex; flex-direction: column; gap: 14px; }
+        .post-card {
+            border-radius: 14px;
+            border: 1px solid rgba(148,163,184,0.35);
+            background: rgba(15,23,42,0.96);
+            padding: 12px 13px;
+            transition: border-color 0.15s ease, transform 0.15s ease, background 0.15s ease;
+        }
+        .post-card:hover { border-color: #6366F1; transform: translateY(-1px); background: rgba(15,23,42,0.99); }
+        .post-title { font-size: 1rem; color: #F9FAFB; margin-bottom: 4px; }
+        .post-meta { font-size: 0.78rem; color: #9CA3AF; margin-bottom: 6px; }
+        .post-summary { font-size: 0.88rem; color: #D1D5DB; margin-bottom: 4px; }
+        .post-more { font-size: 0.8rem; color: #A5B4FC; }
+        .empty-state { font-size: 0.9rem; color: #9CA3AF; margin-top: 16px; }
+        footer {
+            border-top: 1px solid rgba(31,41,55,0.9);
+            padding: 16px 18px 20px;
+            font-size: 0.78rem;
+            color: #9CA3AF;
+        }
+        .footer-inner {
+            max-width: 900px; margin: 0 auto;
+            display: flex; align-items: center; justify-content: space-between;
+            gap: 10px;
+        }
+        .footer-auth { display: flex; gap: 10px; }
+        .footer-auth a { color: #9CA3AF; }
+        .footer-auth a:hover { color: #F9FAFB; }
+        @media (max-width: 640px) {
+            .nav-inner { flex-wrap: wrap; }
+            .nav-links { display: none; }
+            main { padding-top: 18px; }
+            .footer-inner { flex-direction: column; align-items: flex-start; }
+        }
+    </style>
+</head>
+<body>
+<header>
+    <div class="nav-inner">
+        <a href="{{ url_for('index') }}" class="brand">
+            <div class="brand-logo">EP</div>
+            <div class="brand-text">
+                <strong>Planora AI</strong>
+                <span>Blog</span>
+            </div>
+        </a>
+        <nav>
+            <div class="nav-links" aria-label="Primary">
+                <a href="{{ url_for('blog_index') }}">Blog</a>
+                <a href="{{ url_for('index') }}#how-it-works">How it works</a>
+            </div>
+            <div class="nav-auth">
+                <a href="{{ url_for('login_page') }}" class="link-muted">Log in</a>
+                <a href="{{ url_for('signup_page') }}" class="btn-primary">Start planning free</a>
+            </div>
+        </nav>
+    </div>
+</header>
+<main>
+    <header class="page-header">
+        <div class="page-kicker">Insights</div>
+        <h1 class="page-title">Planora AI Blog</h1>
+        <p class="page-subtitle">Playbooks, checklists, and ideas for planning better events with AI.</p>
+    </header>
+
+    {% if posts %}
+    <section class="posts-list" aria-label="Blog posts">
+        {% for post in posts %}
+        <article class="post-card">
+            <a href="{{ url_for('blog_post', slug=post.slug) }}">
+                <h2 class="post-title">{{ post.title }}</h2>
+                <div class="post-meta">
+                    {% if post.published_at %}
+                        {{ post.published_at.strftime('%b %d, %Y') }}
+                    {% endif %}
+                </div>
+                {% if post.summary %}
+                <p class="post-summary">{{ post.summary }}</p>
+                {% endif %}
+                <span class="post-more">Read more →</span>
+            </a>
+        </article>
+        {% endfor %}
+    </section>
+    {% else %}
+    <p class="empty-state">No posts yet. Check back soon for event planning guides and examples.</p>
+    {% endif %}
+</main>
+<footer>
+    <div class="footer-inner">
+        <span>© {{ utcnow().year }} Planora AI</span>
+        <div class="footer-auth">
+            <a href="{{ url_for('login_page') }}">Log in</a>
+            <span>·</span>
+            <a href="{{ url_for('signup_page') }}">Sign up</a>
+        </div>
+    </div>
+</footer>
+</body>
+</html>

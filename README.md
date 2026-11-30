@@ -1,6 +1,6 @@
-# Event Planner AI - Web Interface
+# Planora AI - Web Interface
 
-A simple and elegant web interface for the Event Planner Crew AI system, powered by CrewAI and multiple intelligent agents working together to plan your perfect event.
+A production-oriented web interface for the Planora AI event planning system, powered by CrewAI and a staged, quality-gated planning pipeline.
 
 ## 🚀 Quick Start
 
@@ -39,27 +39,29 @@ A simple and elegant web interface for the Event Planner Crew AI system, powered
    - OpenAI: https://platform.openai.com/api-keys
    - Serper (free): https://serper.dev (for web search functionality)
 
-4. **Run the application**
+4. **Run database migrations**
+   ```bash
+   python3 -m flask db upgrade
+   ```
+
+5. **Run the application**
    ```bash
    python app.py
    ```
 
-5. **Open your browser**
+6. **Open your browser**
 
    Navigate to: `http://localhost:5000`
 
-6. **Login**
+7. **Create an account and login**
 
-   Default credentials:
-   - Username: `admin`
-   - Password: `admin123`
-
-   **Important**: Change the password in `.env` file for production use!
+   - Sign up at `/signup` with a strong password.
+   - For local admin access, seed an admin user in the database (no env master password bypass).
 
 ## 📋 Features
 
 ### Authentication
-- **Secure Login**: Simple authentication system to protect your event planning
+- **Secure Login**: Session-based authentication with CSRF protection and rate limiting
 - **Session Management**: Automatic logout and session handling
 
 ### Web Interface
@@ -68,6 +70,7 @@ A simple and elegant web interface for the Event Planner Crew AI system, powered
 - **Beautiful Results**: View formatted event plans with venue details
 - **Download Plans**: Export your event plan as Markdown
 - **Event History**: View all past events (saved for 30 days)
+- **Real-Time Source Cross-Checks**: Confidence scoring across critical fields (price, availability, schedule)
 - **Responsive Design**: Works on desktop, tablet, and mobile
 
 ### Event History
@@ -86,7 +89,7 @@ The system uses three specialized AI agents:
 
 ### Planning a New Event
 
-1. **Login** with your credentials (default: admin/admin123)
+1. **Login** with your account credentials.
 
 2. **Fill in the event details**:
    - **Event Topic**: Name of your event
@@ -125,21 +128,30 @@ Click the **"🚪 Logout"** button in the top navigation when done
 - **Backend**: Flask (Python web framework)
 - **Frontend**: Vanilla HTML, CSS, JavaScript (no frameworks)
 - **AI Engine**: CrewAI with OpenAI models
-- **Task Processing**: Asynchronous threading for non-blocking execution
-- **Storage**: JSON file-based history with automatic cleanup
+- **Task Processing**: Redis/RQ-backed asynchronous execution with local fallback for development
+- **Storage**: Database-backed event history and structured plan metadata
 - **Authentication**: Session-based with password hashing
 
 ### API Endpoints
 - `POST /api/login` - User authentication
 - `POST /api/logout` - End user session
 - `POST /api/signup` - Create a new user account
+- `GET /api/csrf-token` - Retrieve session CSRF token for state-changing requests
 - `POST /api/forgot-password` - Request a password reset link (no account enumeration)
 - `POST /api/reset-password` - Reset password using a one-time token
 - `POST /api/plan-event` - Submit event details and start planning (protected)
-- `GET /api/status/<task_id>` - Check planning progress (protected)
+- `GET /api/status/<task_id>` - Check planning progress, stage, and quality-gate telemetry (protected)
+- `GET /api/stream/<task_id>` - SSE stream of planning updates and terminal states (protected)
+- `POST /api/follow-up/<task_id>` - Grounded follow-up answers (`explain`, `re-optimize-budget`, `risk-review`) (protected)
+- `GET /api/event/<task_id>` - Get event plan output + structured plan JSON (protected)
 - `GET /api/download/<task_id>` - Download event plan (protected)
 - `GET /api/history` - Get list of past events (protected)
 - `GET /api/history/<task_id>` - Get specific event details (protected)
+
+### Stage-based Implementation Docs
+
+- Stage tracker: `docs/STAGED_IMPLEMENTATION.md`
+- Stage 1 API contract details: `docs/API_CONTRACT_STAGE1.md`
 
 ### Authentication API
 
@@ -212,7 +224,8 @@ SERPER_API_KEY=your-serper-key-here
 
 # Authentication (Required)
 SECRET_KEY=your-secret-key-change-in-production
-ADMIN_PASSWORD=admin123
+# ADMIN_PASSWORD is legacy and should not be used as an auth bypass
+# ADMIN_PASSWORD=change-me
 
 # Optional - customize AI model
 OPENAI_MODEL=gpt-4o-mini
@@ -230,6 +243,38 @@ USE_PERPLEXITY_MCP=false
 # Valid truthy values: 1, true, yes, on (case-insensitive). Default: true when unset.
 USE_GOOGLE_PLACES=true
 
+# Optional - Authoritative real-time source integrations
+YELP_API_KEY=your-yelp-api-key
+TICKETMASTER_API_KEY=your-ticketmaster-api-key
+# GOOGLE_PLACES_API_KEY is reused for Google geocoding/places calls
+TRAVEL_ORIGIN_LOCATION=New York, NY
+
+# Optional - Travel intelligence (Amadeus production endpoint recommended)
+AMADEUS_CLIENT_ID=your-amadeus-client-id
+AMADEUS_CLIENT_SECRET=your-amadeus-client-secret
+AMADEUS_ORIGIN_IATA=JFK
+AMADEUS_BASE_URL=https://api.amadeus.com
+
+# Optional - Calendar intelligence
+GOOGLE_CALENDAR_API_KEY=your-google-calendar-api-key
+GOOGLE_CALENDAR_ID=your-public-calendar-id
+MICROSOFT_TENANT_ID=your-microsoft-tenant-id
+MICROSOFT_CLIENT_ID=your-microsoft-client-id
+MICROSOFT_CLIENT_SECRET=your-microsoft-client-secret
+MICROSOFT_CALENDAR_USER=calendar-user@yourcompany.com
+
+# Optional - Stage execution controls
+PLANNING_STAGE_TIMEOUT_SECONDS=300
+PLANNING_MAX_REVISIONS=2
+SOURCING_CACHE_TTL_SECONDS=1800
+PLANNING_QUALITY_LOW_WATERMARK=75
+REALTIME_SOURCE_ENFORCEMENT=true
+SOURCE_FRESHNESS_ENFORCEMENT=true
+REALTIME_SOURCE_FRESHNESS_SECONDS=1800
+CITATION_SOURCE_ALLOWLIST_ENFORCED=true
+# Optional: extend trusted citation domains
+# CITATION_ALLOWLIST_DOMAINS=yourdomain.com,partnerdomain.com
+
 # Optional - Flask settings
 FLASK_ENV=development
 FLASK_DEBUG=True
@@ -240,15 +285,35 @@ FLASK_DEBUG=True
 These variables control production-hardening behaviour and should be reviewed before deploying:
 
 - `SECRET_KEY` (required): must be a long, random value in production. Changing it invalidates all existing sessions.
-- `ADMIN_PASSWORD` (required): base password value. In production, set this to a strong, unique secret and avoid reusing it elsewhere.
-- `ENABLE_ADMIN_MASTER_PASSWORD` (default: `false`): when set to a truthy value **and** `FLASK_ENV != 'production'`, allows a special "master password" login path for local testing. Leave this **disabled** in production.
-- `SESSION_COOKIE_SECURE` (default: `false`): set to `true` in production so cookies are only sent over HTTPS.
-- `SESSION_COOKIE_SAMESITE` (default: `Strict`): recommended `Strict` in production to reduce CSRF risk; you may relax to `Lax` if you need cross-site navigation behaviour.
+- `ADMIN_PASSWORD` (legacy): do not rely on env-based admin bypasses. Use seeded users with normal password auth.
+- `ENABLE_ADMIN_MASTER_PASSWORD` is ignored by the application as part of security hardening.
+- `SESSION_COOKIE_SECURE` (default: `true` in production, `false` in development): keeps cookies HTTPS-only in production.
+- `SESSION_COOKIE_SAMESITE` (default: `Lax`): `Lax` preserves OAuth redirect flows; use `Strict` only if your deployment does not require cross-site auth redirects.
 - `SESSION_LIFETIME_SECONDS` (default: `1800`): lifetime of authenticated sessions in seconds. Shorter values reduce exposure if a cookie is stolen.
 - `MAX_CONTENT_LENGTH` (default: `2097152`): maximum HTTP request size in bytes. Lower this if you do not expect large payloads.
 - `APP_EXTERNAL_HOST` / `APP_EXTERNAL_SCHEME` (optional): if the app is served behind a reverse proxy or different public hostname, set these so CSRF origin checks can compare against the **external** origin instead of `request.host`.
+- `STRICT_CSRF_ENFORCEMENT` (default: `true`): requires `X-CSRF-Token` on state-changing session-auth requests.
+- `REDIS_URL`: Redis connection used for distributed task status and queueing.
+- `RATE_LIMIT_STORAGE_URL` (default: `REDIS_URL`): Redis connection for distributed rate limits.
+- `RQ_QUEUE_NAME` (default: `default`): queue used for async event and run processing.
+- `REDIS_TASK_BACKEND_ENABLED` (default: `true`): toggles Redis task backend and RQ enqueue path.
+- `STRUCTURED_SECURITY_LOGGING_ENABLED` (default: `true`): enables JSON-formatted security audit events.
+- `SECURITY_LOG_LEVEL` (default: `INFO`): log level for structured security logs.
+- Real-time integrations use strict error sanitization and never include raw secret-bearing exception payloads in API responses.
+- `SOURCE_FRESHNESS_ENFORCEMENT` (default: `true`): fails quality gates when successful source snapshots are stale.
+- `REALTIME_SOURCE_FRESHNESS_SECONDS` (default: `1800`): global freshness TTL for source snapshots (source-specific stricter defaults may apply).
+- `CITATION_SOURCE_ALLOWLIST_ENFORCED` (default: `true`): rejects plans with citation URLs outside trusted domains.
+- `CITATION_ALLOWLIST_DOMAINS` (optional): comma-separated additional trusted domains for citation integrity checks.
 
 The app also automatically applies common security headers (CSP, HSTS in production, X-Frame-Options, X-Content-Type-Options, Referrer-Policy) to all responses.
+
+### Secure local admin setup (no master-password bypass)
+
+Use a normal seeded admin user instead of any environment-password bypass:
+
+1. Create an admin record in the database with a strong unique password.
+2. Log in through `/login` using that username/password.
+3. Keep `ENABLE_ADMIN_MASTER_PASSWORD` unset/false (it is ignored by hardened builds).
 
 ### Email configuration
 
@@ -262,6 +327,38 @@ variables in your `.env`:
 
 In development, you can point these settings at a local test SMTP server such as
 MailHog or smtp4dev to inspect outbound emails without sending real mail.
+
+### Single Sign-On (SSO) configuration and admin UI
+
+SSO is optional and disabled by default. When SSO is off, users log in with a local
+username/password account only.
+
+**Bootstrap via environment (optional):**
+- Set `SSO_ENABLED=true` (or another truthy value) in `.env` to turn on SSO.
+- Set `SSO_PROVIDERS` to a comma-separated list (e.g. `google,microsoft`).
+- For each provider you enable, configure the corresponding client ID/secret and
+  discovery URL, for example:
+  - `SSO_GOOGLE_CLIENT_ID`, `SSO_GOOGLE_CLIENT_SECRET`, `SSO_GOOGLE_DISCOVERY_URL`
+  - `SSO_MICROSOFT_TENANT_ID`, `SSO_MICROSOFT_CLIENT_ID`, `SSO_MICROSOFT_CLIENT_SECRET`, `SSO_MICROSOFT_DISCOVERY_URL`
+
+On first run, these values are used to seed the app's SSO configuration. After that,
+you should manage SSO primarily via the admin UI.
+
+**Using the SSO settings UI:**
+1. Log in as an admin user (the initial `id=1` user is marked admin by default).
+2. Click the **Settings** (⚙️) button in the sidebar.
+3. In the **Single Sign-On (SSO)** page you can:
+   - Enable/disable SSO and choose which providers are active.
+   - Decide whether local username/password logins are allowed when SSO is enabled.
+   - Control whether new users can be auto-created from SSO logins.
+   - Restrict SSO to specific verified email domains.
+   - Configure Google and Microsoft OIDC client details and see the exact redirect URIs to
+     register in each IdP.
+   - Customize the SSO caption text shown on the login page.
+
+The login page automatically shows/hides SSO buttons and providers based on this
+configuration. If SSO is enforced and local login is disabled, username/password
+logins will be rejected with a clear error message.
 
 #### Using Perplexity MCP with CrewAI agents
 
@@ -282,7 +379,6 @@ planner_no_mcp = EventPlanner(use_perplexity_mcp=False)
 
 **Security Note**:
 - Change `SECRET_KEY` to a random secure string in production
-- Change `ADMIN_PASSWORD` to a strong password
 - Never commit your `.env` file to version control
 
 ## 🐛 Troubleshooting

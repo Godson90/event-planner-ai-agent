@@ -44,8 +44,16 @@ from ai_agents.Event_Planner_Crew import (
 )
 from ai_agents.Document_Generator import generate_documents
 from ai_agents.Log import LOGGER
+from src.crews.event_planner.follow_up import generate_follow_up_answer
+from src.utils.markdown_to_html import markdown_to_html
 
-app = Flask(__name__, static_folder='static', static_url_path='/static')
+# Resolve project base directory and serve static assets from the top-level
+# `static/` folder so that the Playwright tests (which expect URLs like
+# `/static/app.js` and `/static/style.css`) see the correct files.
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+STATIC_DIR = os.path.join(BASE_DIR, 'static')
+
+app = Flask(__name__, static_folder=STATIC_DIR, static_url_path='/static')
 app.secret_key = os.getenv('SECRET_KEY', 'your-secret-key-change-in-production')
 logger = LOGGER
 
@@ -186,18 +194,24 @@ def run_crew_async(task_id: str, event_details: Dict[str, Any]) -> None:
 
 @app.route('/')
 def index():
-    """Redirect to login if not authenticated, otherwise serve main page."""
+    """Redirect to login if not authenticated, otherwise serve main page.
+
+    We intentionally serve `index.html` from the top-level `static/` directory
+    (configured via `app.static_folder`) so that the Playwright UI tests see the
+    same frontend that is used in manual runs.
+    """
     if 'logged_in' not in session:
         return redirect(url_for('login_page'))
-    return send_from_directory('static', 'index.html')
+    # Use Flask's static file helper so it respects `static_folder`.
+    return app.send_static_file('index.html')
 
 
 @app.route('/login')
 def login_page():
-    """Serve login page."""
+    """Serve login page from the shared static directory."""
     if 'logged_in' in session:
         return redirect(url_for('index'))
-    return send_from_directory('static', 'login.html')
+    return app.send_static_file('login.html')
 
 
 @app.route('/api/login', methods=['POST'])
@@ -371,6 +385,69 @@ def get_status(task_id: str):
         response['error'] = task_info.get('error', 'Unknown error')
 
     return jsonify(response)
+
+
+@app.route('/api/follow-up/<task_id>', methods=['POST'])
+@login_required
+def follow_up(task_id: str):
+    """Answer a follow-up question about an existing event plan.
+
+    The frontend sends the user's question for a previously completed task.
+    We load the stored plan and venue data from the history JSON file and use
+    the lightweight follow-up helper to generate a grounded markdown answer.
+    """
+    payload = request.get_json(silent=True) or {}
+    question = (payload.get('question') or '').strip()
+
+    if not question:
+        return jsonify({'success': False, 'error': 'Question is required'}), 400
+
+    history_file = os.path.join(HISTORY_DIR, f"{task_id}.json")
+    if not os.path.exists(history_file):
+        return jsonify({'success': False, 'error': 'Event not found'}), 404
+
+    try:
+        with open(history_file, 'r', encoding='utf-8') as f:
+            history_data = json.load(f)
+    except Exception as e:  # noqa: BLE001
+        logger.error("Failed to read history for follow-up %s: %s", task_id, e, exc_info=True)
+        return jsonify({'success': False, 'error': 'Failed to load event history'}), 500
+
+    event_plan = history_data.get('result') or ''
+    venue_data = history_data.get('venue_data') or None
+    event_details = history_data.get('event_details') or None
+
+    try:
+        # The stored plan may be HTML or markdown; the LLM can handle either.
+        answer_markdown = generate_follow_up_answer(
+            event_markdown=event_plan,
+            venue_data=venue_data,
+            question=question,
+            history=None,
+            event_details=event_details,
+        )
+    except ValueError as e:
+        # Validation problems (missing question/plan).
+        return jsonify({'success': False, 'error': str(e)}), 400
+    except Exception as e:  # noqa: BLE001
+        logger.error("Failed to generate follow-up answer for %s: %s", task_id, e, exc_info=True)
+        return jsonify({'success': False, 'error': 'Failed to generate follow-up answer'}), 500
+
+    try:
+        answer_html = markdown_to_html(answer_markdown)
+    except Exception as e:  # noqa: BLE001
+        logger.error("Failed to convert follow-up markdown to HTML for %s: %s", task_id, e, exc_info=True)
+        answer_html = ''
+
+    # The UI tests expect to see the status line "Follow-up answer completed." once
+    # the answer has been rendered in the browser.
+    return jsonify({
+        'success': True,
+        'answer_markdown': answer_markdown,
+        'answer_html': answer_html,
+        'status': 'completed',
+        'message': 'Follow-up answer completed.',
+    })
 
 
 @app.route('/api/download/<task_id>', methods=['GET'])

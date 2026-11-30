@@ -1,5 +1,5 @@
 /**
- * Event Planner AI - ChatGPT-Style Frontend
+ * Planora AI - ChatGPT-Style Frontend
  * Conversational interface for event planning
  */
 
@@ -78,7 +78,7 @@ function autoResizeTextarea() {
 // ===== Conversation Flow =====
 function startConversation() {
     state.currentStep = ConversationSteps.EVENT_TOPIC;
-    addAIMessage("Hi! I'm your Event Planner AI assistant. I'll help you plan your perfect event. Let's get started!\n\nWhat's your event topic or name?");
+    addAIMessage("Hi! I'm your Planora AI assistant. I'll help you plan your perfect event. Let's get started!\n\nWhat's your event topic or name?");
 }
 
 function handleSend() {
@@ -118,18 +118,48 @@ async function processUserInput(input) {
         case ConversationSteps.EVENT_CITY:
             state.eventData.event_city = input;
             state.currentStep = ConversationSteps.TENTATIVE_DATE;
-            addAIMessage("Got it! When are you planning to host this event? Please provide a date (YYYY-MM-DD format).");
+            addAIMessage(
+                "Got it! When are you planning to host this event? You can enter " +
+                "either a single date (YYYY-MM-DD) or a date range like '2025-09-20 to 2025-09-22'."
+            );
             break;
 
-        case ConversationSteps.TENTATIVE_DATE:
-            if (!isValidDate(input)) {
-                addAIMessage("That doesn't look like a valid date. Please use the format YYYY-MM-DD (e.g., 2025-06-15).");
-                return;
+        case ConversationSteps.TENTATIVE_DATE: {
+            const trimmed = input.trim();
+            const rangeMatch = trimmed.split(/\s+to\s+/i);
+
+            if (rangeMatch.length === 2) {
+                const start = rangeMatch[0].trim();
+                const end = rangeMatch[1].trim();
+                if (!isValidDate(start) || !isValidDate(end)) {
+                    addAIMessage(
+                        "For a range, please use 'YYYY-MM-DD to YYYY-MM-DD' (e.g., 2025-09-20 to 2025-09-22)."
+                    );
+                    return;
+                }
+                const startDate = new Date(start);
+                const endDate = new Date(end);
+                if (startDate > endDate) {
+                    addAIMessage("The start date must be on or before the end date.");
+                    return;
+                }
+                state.eventData.event_date_mode = 'range';
+                state.eventData.event_start_date = start;
+                state.eventData.event_end_date = end;
+                state.eventData.tentative_date = start;
+            } else {
+                if (!isValidDate(trimmed)) {
+                    addAIMessage("That doesn't look like a valid date. Please use the format YYYY-MM-DD (e.g., 2025-06-15).");
+                    return;
+                }
+                state.eventData.event_date_mode = 'single';
+                state.eventData.tentative_date = trimmed;
             }
-            state.eventData.tentative_date = input;
+
             state.currentStep = ConversationSteps.EXPECTED_PARTICIPANTS;
             addAIMessage("Excellent! How many people are you expecting to attend?");
             break;
+        }
 
         case ConversationSteps.EXPECTED_PARTICIPANTS:
             const participants = parseInt(input);
@@ -227,7 +257,10 @@ function showConfirmationSummary() {
             </div>
             <div class="summary-item">
                 <span class="summary-label">Date:</span>
-                <span class="summary-value">${state.eventData.tentative_date}</span>
+                <span class="summary-value">${state.eventData.event_start_date && state.eventData.event_end_date
+                    ? `between ${state.eventData.event_start_date} and ${state.eventData.event_end_date}`
+                    : state.eventData.tentative_date}
+                </span>
             </div>
             <div class="summary-item">
                 <span class="summary-label">Participants:</span>

@@ -1,5 +1,5 @@
 /**
- * Event Planner AI - ChatGPT-Style Frontend
+ * Planora AI - ChatGPT-Style Frontend
  * Conversational interface for event planning
  */
 
@@ -23,7 +23,19 @@ let state = {
     currentStep: ConversationSteps.WELCOME,
     eventData: {},
     taskId: null,
-    statusCheckInterval: null
+    statusCheckInterval: null,
+    modelKey: 'basic',
+    planningPreferences: {
+        risk_tolerance: 'medium',
+        quality_mode: 'high',
+        style: 'detailed',
+    },
+    constraints: {
+        accessibility: '',
+        must_include: [],
+        must_exclude: [],
+    },
+    csrfToken: null,
 };
 
 // ===== DOM Elements =====
@@ -32,6 +44,7 @@ const chatInput = document.getElementById('chat-input');
 const sendBtn = document.getElementById('send-btn');
 const newChatBtn = document.getElementById('new-chat-btn');
 const logoutBtn = document.getElementById('logout-btn');
+const settingsBtn = document.getElementById('settings-btn');
 const historyList = document.getElementById('history-list');
 const historyEmpty = document.getElementById('history-empty');
 const mobileMenuToggle = document.getElementById('mobile-menu-toggle');
@@ -41,11 +54,27 @@ const sidebar = document.getElementById('sidebar');
 document.addEventListener('DOMContentLoaded', () => {
     initializeChat();
     setupEventListeners();
+    initModelSelector();
     loadHistory();
+    loadProfile();
 });
 
 function initializeChat() {
     startConversation();
+}
+
+function initModelSelector() {
+    const modelSelect = document.getElementById('model-select');
+    if (!modelSelect) return;
+
+    // Initialize from current value
+    const initial = modelSelect.value || 'basic';
+    state.modelKey = initial;
+
+    modelSelect.addEventListener('change', () => {
+        const value = modelSelect.value || 'basic';
+        state.modelKey = value;
+    });
 }
 
 function setupEventListeners() {
@@ -71,6 +100,12 @@ function setupEventListeners() {
 
     // Logout button
     logoutBtn.addEventListener('click', handleLogout);
+
+    if (settingsBtn) {
+        settingsBtn.addEventListener('click', () => {
+            window.location.href = '/settings';
+        });
+    }
 
     // Mobile menu toggle
     mobileMenuToggle.addEventListener('click', toggleMobileMenu);
@@ -105,13 +140,14 @@ function closeMobileMenu() {
 
 function autoResizeTextarea() {
     chatInput.style.height = 'auto';
-    chatInput.style.height = Math.min(chatInput.scrollHeight, 200) + 'px';
+    // Keep the input comfortable but let it grow before scrolling.
+    chatInput.style.height = Math.min(chatInput.scrollHeight, 220) + 'px';
 }
 
 // ===== Conversation Flow =====
 function startConversation() {
     state.currentStep = ConversationSteps.EVENT_TOPIC;
-    addAIMessage("Hi! I'm your Event Planner AI assistant. I'll help you plan your perfect event. Let's get started!\n\nWhat's your event topic or name?");
+    addAIMessage("Hi! I'm your Planora AI assistant. I'll help you plan your perfect event. Let's get started!\n\nWhat's your event topic or name?");
 }
 
 function handleSend() {
@@ -131,11 +167,11 @@ function handleSend() {
 async function processUserInput(input) {
     showTypingIndicator();
 
-    await delay(800); // Simulate AI thinking
+    try {
+        await delay(800); // Simulate AI thinking
+        removeTypingIndicator();
 
-    removeTypingIndicator();
-
-    switch (state.currentStep) {
+        switch (state.currentStep) {
         case ConversationSteps.EVENT_TOPIC:
             state.eventData.event_topic = input;
             state.currentStep = ConversationSteps.EVENT_DESCRIPTION;
@@ -151,18 +187,52 @@ async function processUserInput(input) {
         case ConversationSteps.EVENT_CITY:
             state.eventData.event_city = input;
             state.currentStep = ConversationSteps.TENTATIVE_DATE;
-            addAIMessage("Got it! When are you planning to host this event? Please provide a date (YYYY-MM-DD format).");
+            addAIMessage(
+                "Got it! When are you planning to host this event? You can enter " +
+                "either a single date (YYYY-MM-DD) or a date range like '2025-09-20 to 2025-09-22'."
+            );
             break;
 
-        case ConversationSteps.TENTATIVE_DATE:
-            if (!isValidDate(input)) {
-                addAIMessage("That doesn't look like a valid date. Please use the format YYYY-MM-DD (e.g., 2025-06-15).");
-                return;
+        case ConversationSteps.TENTATIVE_DATE: {
+            // Allow either single date or simple "start to end" range input.
+            const trimmed = input.trim();
+            const rangeMatch = trimmed.split(/\s+to\s+/i);
+
+            if (rangeMatch.length === 2) {
+                const start = rangeMatch[0].trim();
+                const end = rangeMatch[1].trim();
+                if (!isValidDate(start) || !isValidDate(end)) {
+                    addAIMessage(
+                        "For a range, please use 'YYYY-MM-DD to YYYY-MM-DD' (e.g., 2025-09-20 to 2025-09-22)."
+                    );
+                    return;
+                }
+                const startDate = new Date(start);
+                const endDate = new Date(end);
+                if (startDate > endDate) {
+                    addAIMessage("The start date must be on or before the end date.");
+                    return;
+                }
+                state.eventData.event_date_mode = 'range';
+                state.eventData.event_start_date = start;
+                state.eventData.event_end_date = end;
+                // For compatibility with backend/tasks
+                state.eventData.tentative_date = start;
+                state.eventData.event_date_display = `between ${start} and ${end}`;
+            } else {
+                if (!isValidDate(trimmed)) {
+                    addAIMessage("That doesn't look like a valid date. Please use the format YYYY-MM-DD (e.g., 2025-06-15).");
+                    return;
+                }
+                state.eventData.event_date_mode = 'single';
+                state.eventData.tentative_date = trimmed;
+                state.eventData.event_date_display = trimmed;
             }
-            state.eventData.tentative_date = input;
+
             state.currentStep = ConversationSteps.EXPECTED_PARTICIPANTS;
             addAIMessage("Excellent! How many people are you expecting to attend?");
             break;
+        }
 
         case ConversationSteps.EXPECTED_PARTICIPANTS:
             const participants = parseInt(input);
@@ -199,10 +269,15 @@ async function processUserInput(input) {
             // streaming during the initial planning run only.
             try {
                 showTypingIndicator();
+                const headers = await getJsonHeaders();
+                const followUpMode = detectFollowUpMode(input);
                 const response = await fetch(`/api/follow-up/${state.taskId}`, {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ question: input })
+                    headers,
+                    body: JSON.stringify({
+                        question: input,
+                        mode: followUpMode,
+                    })
                 });
 
                 const data = await response.json().catch(() => null);
@@ -214,23 +289,66 @@ async function processUserInput(input) {
                     return;
                 }
 
-                const answerHtml = data.answer_html || '';
-                const answerMarkdown = data.answer_markdown || '';
+                const variants = Array.isArray(data.variants) ? data.variants : null;
 
-                if (answerHtml) {
-                    // Render HTML answer directly
-                    addAIMessage('', answerHtml);
-                } else if (answerMarkdown) {
-                    // Fallback: render markdown
-                    addAIMessage(answerMarkdown);
+                if (variants && variants.length > 0) {
+                    // Render three ChatGPT-style options when the backend provides variants.
+                    const groupHtmlParts = [];
+                    groupHtmlParts.push('<div class="multi-variant-group">');
+                    variants.forEach((variant) => {
+                        const label = variant.label || variant.id || '';
+                        const description = variant.description || '';
+                        const vHtml = variant.answer_html || '';
+                        const header = `
+                            <div class="variant-header">
+                                <div class="variant-label">${escapeHtml(label)}</div>
+                                ${description ? `<div class="variant-description">${escapeHtml(description)}</div>` : ''}
+                            </div>
+                        `;
+                        const body = vHtml || formatMarkdown(variant.answer_markdown || '');
+                        groupHtmlParts.push(`
+                            <div class="variant-card">
+                                ${header}
+                                <div class="variant-body">${body}</div>
+                            </div>
+                        `);
+                    });
+                    groupHtmlParts.push('</div>');
+
+                    addAIMessage('', groupHtmlParts.join(''));
                 } else {
-                    addAIMessage('⚠️ Received an empty follow-up answer from the server.');
+                    // Backwards-compatible single-answer behaviour.
+                    const answerHtml = data.answer_html || '';
+                    const answerMarkdown = data.answer_markdown || '';
+
+                    if (answerHtml) {
+                        addAIMessage('', answerHtml);
+                    } else if (answerMarkdown) {
+                        addAIMessage(answerMarkdown);
+                    } else {
+                        addAIMessage('⚠️ Received an empty follow-up answer from the server.');
+                    }
                 }
+
+                // Emit an explicit completion status line so tests can detect
+                // that the follow-up pipeline has finished.
+                const completionMessage = (data.message && String(data.message)) || 'Follow-up answer completed.';
+                const grounding = typeof data.grounding_score === 'number'
+                    ? ` (Grounding score: ${data.grounding_score.toFixed(1)}/100)`
+                    : '';
+                addAIMessage(`${completionMessage}${grounding}`);
             } catch (err) {
                 removeTypingIndicator();
                 addAIMessage(`❌ Sorry, I couldn't process that follow-up: ${err.message}`);
             }
             break;
+    }
+    } catch (err) {
+        // Ensure the typing indicator is cleared and surface a helpful
+        // error message instead of failing silently.
+        removeTypingIndicator();
+        console.error('Error in processUserInput:', err);
+        addAIMessage(`⚠️ Sorry, something went wrong while processing that step: ${err && err.message ? err.message : err}`);
     }
 }
 
@@ -299,7 +417,7 @@ function showConfirmationSummary() {
             </div>
             <div class="summary-item">
                 <span class="summary-label">Date:</span>
-                <span class="summary-value">${state.eventData.tentative_date}</span>
+                <span class="summary-value">${state.eventData.event_date_display || state.eventData.tentative_date}</span>
             </div>
             <div class="summary-item">
                 <span class="summary-label">Participants:</span>
@@ -330,19 +448,34 @@ async function confirmAndPlan() {
 
     try {
         // Submit event for planning
+        const payload = {
+            ...state.eventData,
+            model_key: state.modelKey || 'basic',
+            planning_preferences: state.planningPreferences,
+            constraints: state.constraints,
+        };
+        const headers = await getJsonHeaders();
+
         const response = await fetch('/api/plan-event', {
             method: 'POST',
-            headers: {
-                'Content-Type': 'application/json'
-            },
-            body: JSON.stringify(state.eventData)
+            headers,
+            body: JSON.stringify(payload)
         });
 
-        if (!response.ok) {
-            throw new Error('Failed to start event planning');
+        let data = null;
+        try {
+            data = await response.json();
+        } catch (_) {
+            // ignore JSON parse errors, will fall back to generic message
         }
 
-        const data = await response.json();
+        if (!response.ok || !data || !data.success) {
+            const message = (data && data.error) || 'Failed to start event planning.';
+            addAIMessage(`❌ ${message}`);
+            state.currentStep = ConversationSteps.CONFIRMATION;
+            return;
+        }
+
         state.taskId = data.task_id;
 
         // Start streaming updates
@@ -402,6 +535,20 @@ function startStreamingUpdates() {
                 state.currentStep = ConversationSteps.FOLLOW_UP;
                 return;
             }
+            if (message.type === 'needs_revision') {
+                eventSource.close();
+                currentStreamingMessageId = null;
+                const score = typeof message.quality_score === 'number'
+                    ? message.quality_score.toFixed(1)
+                    : 'n/a';
+                addAIMessage(
+                    `⚠️ The plan is available but flagged for revision (quality score: ${score}/100). ` +
+                    'Review the result and run a budget or risk follow-up to refine it.'
+                );
+                showDownloadOptions();
+                state.currentStep = ConversationSteps.FOLLOW_UP;
+                return;
+            }
         } catch (error) {
             console.error('Error parsing stream message:', error);
         }
@@ -431,6 +578,13 @@ function startStatusPolling() {
             if (data.status === 'completed') {
                 clearInterval(state.statusCheckInterval);
                 displayResults(data);
+            } else if (data.status === 'needs_revision') {
+                clearInterval(state.statusCheckInterval);
+                displayResults(data);
+                const score = typeof data.quality_score === 'number'
+                    ? data.quality_score.toFixed(1)
+                    : 'n/a';
+                addAIMessage(`⚠️ Plan needs revision (quality score: ${score}/100).`);
             } else if (data.status === 'failed') {
                 clearInterval(state.statusCheckInterval);
                 addAIMessage(`❌ Event planning failed: ${data.error}`);
@@ -607,7 +761,8 @@ function showDownloadOptions() {
 function formatMarkdown(text) {
     if (!text) return '';
 
-    // Escape HTML first to prevent injection
+    // Escape HTML first to prevent injection. Callers that pass in HTML should
+    // skip this helper and assign innerHTML directly.
     let formatted = escapeHtml(text);
 
     // Headers (must be at start of line)
@@ -717,6 +872,78 @@ function scrollToBottom() {
 }
 
 // ===== History Management =====
+async function loadProfile() {
+    if (!settingsBtn) return;
+
+    try {
+        const response = await fetch('/api/profile');
+        if (!response.ok) {
+            settingsBtn.style.display = 'none';
+            return;
+        }
+        const data = await response.json().catch(() => null);
+        if (!data || !data.success || !data.data || !data.data.user) {
+            settingsBtn.style.display = 'none';
+            return;
+        }
+        const user = data.data.user;
+        const tenant = data.data.tenant || {};
+        const usage = data.data.usage || {};
+        const plan = tenant.plan || {};
+
+        // Admin-only settings button
+        if (user.is_admin) {
+            settingsBtn.style.display = 'flex';
+        } else {
+            settingsBtn.style.display = 'none';
+        }
+
+        // Top-right profile button (initials + click to /profile)
+        const profileBtn = document.getElementById('top-profile-btn');
+        const initialsSpan = document.getElementById('top-profile-initials');
+        if (profileBtn && initialsSpan) {
+            const base = (user.username || user.email || '?').trim();
+            const initial = base ? base[0].toUpperCase() : 'U';
+            initialsSpan.textContent = initial;
+            profileBtn.addEventListener('click', () => {
+                window.location.href = '/profile';
+            });
+        }
+
+        // Tenant/plan + simple usage indicator (ChatGPT-style plan pill text)
+        const usageDiv = document.getElementById('top-usage');
+        if (usageDiv) {
+            const planLabel = plan.label ? String(plan.label) : 'Standard';
+            const monthCount = typeof usage.events_this_month === 'number' ? usage.events_this_month : 0;
+            const limit = typeof plan.monthly_event_limit === 'number' ? plan.monthly_event_limit : null;
+            let planText;
+            if (limit != null) {
+                planText = `${planLabel} · ${monthCount} of ${limit} events this month`;
+            } else {
+                planText = `${planLabel} · ${monthCount} events this month`;
+            }
+            usageDiv.textContent = planText;
+        }
+
+        // Show upgrade button for non-enterprise plans
+        const upgradeBtn = document.getElementById('top-upgrade-btn');
+        if (upgradeBtn) {
+            const planName = plan.name ? String(plan.name).toLowerCase() : 'standard';
+            if (planName !== 'enterprise') {
+                upgradeBtn.style.display = 'inline-flex';
+                upgradeBtn.addEventListener('click', () => {
+                    window.location.href = '/billing';
+                });
+            } else {
+                upgradeBtn.style.display = 'none';
+            }
+        }
+    } catch (err) {
+        console.error('Failed to load profile:', err);
+        settingsBtn.style.display = 'none';
+    }
+}
+
 function loadHistory() {
     fetch('/api/history')
         .then(res => res.json())
@@ -741,7 +968,7 @@ function loadHistory() {
         .catch(err => console.error('Failed to load history:', err));
 }
 
-function deleteHistory(event, taskId) {
+async function deleteHistory(event, taskId) {
     // Prevent triggering loadHistoryEvent
     event.stopPropagation();
 
@@ -749,22 +976,23 @@ function deleteHistory(event, taskId) {
         return;
     }
 
-    fetch(`/api/history/${taskId}`, {
-        method: 'DELETE'
-    })
-    .then(res => res.json())
-    .then(data => {
+    try {
+        const headers = await getJsonHeaders();
+        const response = await fetch(`/api/history/${taskId}`, {
+            method: 'DELETE',
+            headers,
+        });
+        const data = await response.json();
         if (data.success) {
             // Reload history list
             loadHistory();
         } else {
             alert('Failed to delete history: ' + (data.error || 'Unknown error'));
         }
-    })
-    .catch(err => {
+    } catch (err) {
         console.error('Delete failed:', err);
         alert('Failed to delete history');
-    });
+    }
 }
 
 function formatDate(dateString) {
@@ -850,12 +1078,26 @@ function handleDownload(format, taskId = null) {
 
 // ===== Utility Functions =====
 function resetConversation() {
+    const preservedModelKey = state.modelKey || 'basic';
+    const preservedCsrfToken = state.csrfToken || null;
     chatMessages.innerHTML = '';
     state = {
         currentStep: ConversationSteps.WELCOME,
         eventData: {},
         taskId: null,
-        statusCheckInterval: null
+        statusCheckInterval: null,
+        modelKey: preservedModelKey,
+        planningPreferences: {
+            risk_tolerance: 'medium',
+            quality_mode: 'high',
+            style: 'detailed',
+        },
+        constraints: {
+            accessibility: '',
+            must_include: [],
+            must_exclude: [],
+        },
+        csrfToken: preservedCsrfToken,
     };
     if (state.statusCheckInterval) {
         clearInterval(state.statusCheckInterval);
@@ -866,11 +1108,10 @@ function resetConversation() {
 async function handleLogout() {
     if (confirm('Are you sure you want to logout?')) {
         try {
+            const headers = await getJsonHeaders();
             const response = await fetch('/api/logout', {
                 method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json'
-                }
+                headers,
             });
 
             if (response.ok) {
@@ -901,4 +1142,49 @@ function escapeHtml(text) {
 
 function delay(ms) {
     return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+function detectFollowUpMode(input) {
+    const q = (input || '').toLowerCase();
+    if (
+        q.includes('budget') ||
+        q.includes('cost') ||
+        q.includes('reallocate') ||
+        q.includes('optimize')
+    ) {
+        return 're-optimize-budget';
+    }
+    if (
+        q.includes('risk') ||
+        q.includes('contingency') ||
+        q.includes('mitigation')
+    ) {
+        return 'risk-review';
+    }
+    return 'explain';
+}
+
+async function getCsrfToken() {
+    if (state.csrfToken) {
+        return state.csrfToken;
+    }
+    const response = await fetch('/api/csrf-token');
+    if (!response.ok) {
+        return null;
+    }
+    const headerToken = response.headers.get('X-CSRF-Token');
+    const data = await response.json().catch(() => null);
+    state.csrfToken = headerToken || (data && data.csrf_token) || null;
+    return state.csrfToken;
+}
+
+async function getJsonHeaders() {
+    const headers = {
+        'Content-Type': 'application/json',
+    };
+    const csrfToken = await getCsrfToken();
+    if (csrfToken) {
+        headers['X-CSRF-Token'] = csrfToken;
+    }
+    return headers;
 }

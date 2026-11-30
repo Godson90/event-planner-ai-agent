@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 260" role="img" aria-labelledby="title desc">
+  <title id="title">Planora AI Professional Logo</title>
+  <desc id="desc">Professional logo featuring a modern event mark and Planora AI wordmark.</desc>
+
+  <defs>
+    <linearGradient id="ep-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1D4ED8"/>
+      <stop offset="100%" stop-color="#0EA5E9"/>
+    </linearGradient>
+    <linearGradient id="ep-card" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#F8FBFF"/>
+      <stop offset="100%" stop-color="#E8F1FF"/>
+    </linearGradient>
+    <filter id="ep-shadow" x="-30%" y="-30%" width="160%" height="160%">
+      <feDropShadow dx="0" dy="10" stdDeviation="10" flood-color="#0B2D70" flood-opacity="0.2"/>
+    </filter>
+  </defs>
+
+  <!-- Icon -->
+  <g transform="translate(24 24)" filter="url(#ep-shadow)">
+    <rect x="0" y="0" width="212" height="212" rx="52" fill="url(#ep-bg)"/>
+
+    <rect x="42" y="44" width="128" height="128" rx="26" fill="url(#ep-card)"/>
+    <rect x="42" y="44" width="128" height="34" rx="20" fill="#D8E6FF"/>
+
+    <rect x="66" y="32" width="10" height="22" rx="5" fill="#3558A7"/>
+    <rect x="136" y="32" width="10" height="22" rx="5" fill="#3558A7"/>
+
+    <rect x="62" y="92" width="42" height="9" rx="4.5" fill="#8AAFFF"/>
+    <rect x="62" y="110" width="62" height="9" rx="4.5" fill="#AAC4FF"/>
+
+    <path d="M112 124c0-17.673 14.327-32 32-32s32 14.327 32 32c0 22.2-32 51-32 51s-32-28.8-32-51Z" fill="#1D4ED8"/>
+    <circle cx="144" cy="124" r="12" fill="#FFFFFF"/>
+    <circle cx="144" cy="124" r="5" fill="#9CB8FF"/>
+  </g>
+
+  <!-- Wordmark -->
+  <g transform="translate(270 84)">
+    <text x="0" y="38" fill="#0F172A" font-family="Avenir Next, Avenir, Segoe UI, Helvetica Neue, Arial, sans-serif" font-size="64" font-weight="800" letter-spacing="-1.2">Event Planner</text>
+    <text x="0" y="92" fill="#1D4ED8" font-family="Avenir Next, Avenir, Segoe UI, Helvetica Neue, Arial, sans-serif" font-size="40" font-weight="700" letter-spacing="5">AI</text>
+    <rect x="72" y="74" width="340" height="2" rx="1" fill="#D4DEF0"/>
+    <text x="0" y="128" fill="#64748B" font-family="Avenir Next, Avenir, Segoe UI, Helvetica Neue, Arial, sans-serif" font-size="22" font-weight="600" letter-spacing="1.2">Plan with clarity. Execute with confidence.</text>
+  </g>
+</svg>

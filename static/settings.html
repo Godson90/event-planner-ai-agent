@@ -1,0 +1,253 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+    <title>Settings - Planora AI</title>
+    <link rel="stylesheet" href="/static/style.css">
+    <style>
+        .settings-container {
+            flex: 1;
+            display: flex;
+            flex-direction: column;
+            padding: 20px;
+            overflow-y: auto;
+        }
+        .settings-header {
+            margin-bottom: 16px;
+        }
+        .settings-header h1 {
+            font-size: 1.4rem;
+            margin-bottom: 4px;
+        }
+        .settings-header p {
+            font-size: 0.9rem;
+            opacity: 0.7;
+        }
+        .settings-section {
+            background: var(--bg-secondary);
+            border: 1px solid var(--border-color);
+            border-radius: 12px;
+            padding: 16px 18px;
+            margin-bottom: 16px;
+        }
+        .settings-section h2 {
+            font-size: 1.05rem;
+            margin-bottom: 10px;
+        }
+        .settings-grid {
+            display: grid;
+            grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+            gap: 10px 16px;
+            align-items: center;
+        }
+        .settings-label {
+            font-size: 0.9rem;
+            color: var(--text-secondary);
+        }
+        .settings-control input,
+        .settings-control textarea,
+        .settings-control select {
+            width: 100%;
+            padding: 6px 8px;
+            border-radius: 6px;
+            border: 1px solid var(--input-border);
+            background: var(--sidebar-hover);
+            color: var(--text-primary);
+            font-size: 0.9rem;
+        }
+        .settings-control input[type="checkbox"] {
+            width: auto;
+        }
+        .settings-help {
+            grid-column: 1 / -1;
+            font-size: 0.8rem;
+            opacity: 0.7;
+        }
+        .settings-actions {
+            display: flex;
+            justify-content: flex-end;
+            gap: 8px;
+            margin-top: 16px;
+        }
+        .settings-error {
+            margin-top: 8px;
+            color: #fecaca;
+            font-size: 0.85rem;
+        }
+        .settings-success {
+            margin-top: 8px;
+            color: #bbf7d0;
+            font-size: 0.85rem;
+        }
+        .redirect-uri {
+            font-size: 0.8rem;
+            opacity: 0.8;
+            word-break: break-all;
+        }
+        @media (max-width: 768px) {
+            .settings-grid {
+                grid-template-columns: minmax(0, 1fr);
+            }
+        }
+    </style>
+</head>
+<body>
+    <div class="app-container">
+        <!-- Mobile Menu Toggle -->
+        <button class="mobile-menu-toggle" id="mobile-menu-toggle" aria-label="Toggle menu">
+            <span></span>
+            <span></span>
+            <span></span>
+        </button>
+
+        <!-- Sidebar (reused from main app) -->
+        <aside class="sidebar" id="sidebar">
+            <div class="sidebar-header">
+                <div class="sidebar-brand" aria-label="Planora AI">
+                    <img src="/static/planora-logo.svg" alt="Planora AI logo" class="sidebar-logo">
+                </div>
+                <p>Admin Settings</p>
+            </div>
+
+            <button class="new-chat-btn" id="new-chat-btn" onclick="window.location.href='/'">
+                <span>⬅️</span>
+                <span>Back to App</span>
+            </button>
+
+            <div class="history-container">
+                <h3>Sections</h3>
+                <div class="history-list">
+                    <div class="history-item">
+                        <div class="history-content">
+                            <div class="history-title">SSO Configuration</div>
+                            <div class="history-date">Identity & Login</div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <button class="logout-btn" id="logout-btn">
+                <span>🚪</span>
+                <span>Logout</span>
+            </button>
+        </aside>
+
+        <!-- Settings content -->
+        <main class="settings-container">
+            <div class="settings-header">
+                <h1>Single Sign-On (SSO)</h1>
+                <p>Configure identity providers and login behavior for Planora AI.</p>
+            </div>
+
+            <form id="sso-form" novalidate>
+                <div class="settings-section">
+                    <h2>Global Settings</h2>
+                    <div class="settings-grid">
+                        <div class="settings-label">
+                            <label for="sso-enabled">Enable SSO</label>
+                        </div>
+                        <div class="settings-control">
+                            <input type="checkbox" id="sso-enabled" name="sso_enabled">
+                        </div>
+
+                        <div class="settings-label">Enabled providers</div>
+                        <div class="settings-control">
+                            <label><input type="checkbox" id="provider-google"> Google</label>
+                            <br>
+                            <label><input type="checkbox" id="provider-microsoft"> Microsoft</label>
+                        </div>
+
+                        <div class="settings-label">
+                            <label for="allow-local-login">Allow local login</label>
+                        </div>
+                        <div class="settings-control">
+                            <input type="checkbox" id="allow-local-login" checked>
+                            <div class="settings-help">When disabled and SSO is enabled, users must sign in via SSO.</div>
+                        </div>
+
+                        <div class="settings-label">
+                            <label for="allow-sso-signup">Allow new users via SSO</label>
+                        </div>
+                        <div class="settings-control">
+                            <input type="checkbox" id="allow-sso-signup" checked>
+                            <div class="settings-help">If disabled, only existing users can link SSO identities; no auto-provisioning.</div>
+                        </div>
+
+                        <div class="settings-label">
+                            <label for="allowed-email-domains">Allowed email domains</label>
+                        </div>
+                        <div class="settings-control">
+                            <input type="text" id="allowed-email-domains" placeholder="example.com, corp.example.com">
+                            <div class="settings-help">Optional. Limit SSO to specific verified email domains.</div>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="settings-section">
+                    <h2>Google OpenID Connect</h2>
+                    <div class="settings-grid">
+                        <div class="settings-label"><label for="google-client-id">Client ID</label></div>
+                        <div class="settings-control"><input type="text" id="google-client-id"></div>
+
+                        <div class="settings-label"><label for="google-client-secret">Client Secret</label></div>
+                        <div class="settings-control">
+                            <input type="password" id="google-client-secret" placeholder="Leave blank to keep existing secret">
+                            <div class="settings-help" id="google-secret-help"></div>
+                        </div>
+
+                        <div class="settings-label"><label for="google-discovery-url">Discovery URL</label></div>
+                        <div class="settings-control"><input type="text" id="google-discovery-url"></div>
+
+                        <div class="settings-label">Redirect URI</div>
+                        <div class="settings-control redirect-uri" id="google-redirect-uri"></div>
+                    </div>
+                </div>
+
+                <div class="settings-section">
+                    <h2>Microsoft Entra ID (Azure AD)</h2>
+                    <div class="settings-grid">
+                        <div class="settings-label"><label for="microsoft-tenant-id">Tenant ID</label></div>
+                        <div class="settings-control"><input type="text" id="microsoft-tenant-id"></div>
+
+                        <div class="settings-label"><label for="microsoft-client-id">Client ID</label></div>
+                        <div class="settings-control"><input type="text" id="microsoft-client-id"></div>
+
+                        <div class="settings-label"><label for="microsoft-client-secret">Client Secret</label></div>
+                        <div class="settings-control">
+                            <input type="password" id="microsoft-client-secret" placeholder="Leave blank to keep existing secret">
+                            <div class="settings-help" id="microsoft-secret-help"></div>
+                        </div>
+
+                        <div class="settings-label"><label for="microsoft-discovery-url">Discovery URL</label></div>
+                        <div class="settings-control"><input type="text" id="microsoft-discovery-url"></div>
+
+                        <div class="settings-label">Redirect URI</div>
+                        <div class="settings-control redirect-uri" id="microsoft-redirect-uri"></div>
+                    </div>
+                </div>
+
+                <div class="settings-section">
+                    <h2>Login Page Display</h2>
+                    <div class="settings-grid">
+                        <div class="settings-label"><label for="login-sso-caption">SSO caption</label></div>
+                        <div class="settings-control">
+                            <textarea id="login-sso-caption" rows="2" placeholder="Single sign-on is managed by your organization."></textarea>
+                        </div>
+                        <div class="settings-help">Shown under the SSO buttons on the login page when SSO is enabled.</div>
+                    </div>
+
+                    <div class="settings-actions">
+                        <button type="button" class="btn btn-secondary" id="sso-reset-btn">Reset</button>
+                        <button type="submit" class="btn btn-primary" id="sso-save-btn">Save Changes</button>
+                    </div>
+                    <div class="settings-error" id="sso-error" style="display:none;"></div>
+                    <div class="settings-success" id="sso-success" style="display:none;"></div>
+                </div>
+            </form>
+        </main>
+    </div>
+
+    <script src="/static/settings.js"></script>
+</body>
+</html>

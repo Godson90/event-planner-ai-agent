@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Billing & Plans - Planora AI</title>
+    <link rel="stylesheet" href="/static/style.css">
+    <style>
+        body {
+            background: radial-gradient(circle at top, #111827 0, #020617 45%, #000 100%);
+            height: 100vh;
+            overflow: hidden;
+        }
+        .billing-shell {
+            display: flex;
+            height: 100vh;
+            width: 100%;
+        }
+        .billing-main {
+            flex: 1;
+            display: flex;
+            flex-direction: column;
+            min-width: 0;
+        }
+        .billing-content {
+            flex: 1;
+            padding: 24px 24px 32px;
+            overflow-y: auto;
+            background: rgba(15, 23, 42, 0.98);
+        }
+        .billing-header {
+            margin-bottom: 20px;
+        }
+        .billing-title {
+            font-size: 1.4rem;
+            font-weight: 600;
+            color: #f9fafb;
+            margin-bottom: 4px;
+        }
+        .billing-subtitle {
+            font-size: 0.9rem;
+            color: #9ca3af;
+        }
+        .billing-card {
+            background: #020617;
+            border-radius: 16px;
+            border: 1px solid rgba(148, 163, 184, 0.3);
+            padding: 18px 18px 16px;
+            max-width: 560px;
+        }
+        .billing-card h2 {
+            font-size: 1rem;
+            color: #e5e7eb;
+            margin-bottom: 6px;
+        }
+        .billing-card p {
+            font-size: 0.9rem;
+            color: #9ca3af;
+            margin-bottom: 10px;
+        }
+        .billing-coming-soon {
+            font-size: 0.85rem;
+            color: #9ca3af;
+            margin-top: 10px;
+        }
+        .billing-cta-row {
+            margin-top: 12px;
+            display: flex;
+            flex-wrap: wrap;
+            gap: 10px;
+        }
+        .billing-cta-primary {
+            padding: 9px 16px;
+            border-radius: 999px;
+            border: none;
+            background: linear-gradient(135deg, #4F46E5 0%, #6366F1 45%, #0EA5E9 100%);
+            color: #F9FAFB;
+            font-weight: 600;
+            font-size: 0.9rem;
+            cursor: pointer;
+        }
+        .billing-cta-secondary {
+            padding: 8px 14px;
+            border-radius: 999px;
+            border: 1px solid rgba(148, 163, 184, 0.45);
+            background: rgba(15, 23, 42, 0.6);
+            color: #E5E7EB;
+            font-size: 0.85rem;
+            text-decoration: none;
+        }
+        @media (max-width: 640px) {
+            .billing-content {
+                padding: 18px 14px 24px;
+            }
+        }
+    </style>
+</head>
+<body>
+<div class="billing-shell">
+    <aside class="sidebar" id="sidebar">
+        <div class="sidebar-header">
+            <div class="sidebar-brand" aria-label="Planora AI">
+                <img src="/static/planora-logo.svg" alt="Planora AI logo" class="sidebar-logo">
+            </div>
+            <p>Billing</p>
+        </div>
+
+        <button class="new-chat-btn" type="button" onclick="window.location.href='/'">
+            <span>⬅️</span>
+            <span>Back to app</span>
+        </button>
+
+        <div class="history-container">
+            <h3>Pages</h3>
+            <div class="history-list">
+                <div class="history-item">
+                    <div class="history-content">
+                        <div class="history-title">Plans & Billing</div>
+                        <div class="history-date">Coming soon</div>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <button class="logout-btn" id="logout-btn">
+            <span>🚪</span>
+            <span>Logout</span>
+        </button>
+    </aside>
+
+    <div class="main-shell billing-main">
+        <header class="top-bar">
+            <div class="top-bar-left">
+                <span class="top-bar-title">Billing & Plans</span>
+            </div>
+            <div class="top-bar-right">
+                <a href="/profile" class="back-link">Back to Profile</a>
+            </div>
+        </header>
+
+        <main class="billing-content">
+            <div class="billing-header">
+                <div class="billing-title">Manage your plan</div>
+                <div class="billing-subtitle">Upgrade to unlock more monthly events and advanced workflows.</div>
+            </div>
+
+            <section class="billing-card" aria-labelledby="billing-current-plan-heading">
+                <h2 id="billing-current-plan-heading">Plans & billing coming soon</h2>
+                <p>
+                    This is a placeholder page. In a future update, you will be able to manage your
+                    subscription, change plans (Free, Pro, Enterprise), and view invoices directly
+                    from here.
+                </p>
+                <div class="billing-cta-row">
+                    <button type="button" class="billing-cta-primary" onclick="window.location.href='/profile'">
+                        View current plan details
+                    </button>
+                    <a href="/" class="billing-cta-secondary">Back to Event Planner</a>
+                </div>
+                <div class="billing-coming-soon">
+                    For now, this link is for navigation only and does not change your plan.
+                </div>
+            </section>
+        </main>
+    </div>
+</div>
+
+<script>
+  // Reuse the same logout behavior as other pages
+  document.addEventListener('DOMContentLoaded', () => {
+    const logoutBtn = document.getElementById('logout-btn');
+    if (!logoutBtn) return;
+    logoutBtn.addEventListener('click', async () => {
+      if (!confirm('Are you sure you want to logout?')) return;
+      try {
+        const response = await fetch('/api/logout', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+        });
+        if (response.ok) {
+          window.location.href = '/login';
+        } else {
+          alert('Logout failed. Please try again.');
+        }
+      } catch (err) {
+        console.error('Logout error:', err);
+        alert('Logout failed. Please try again.');
+      }
+    });
+  });
+</script>
+</body>
+</html>

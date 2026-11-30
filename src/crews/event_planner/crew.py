@@ -50,16 +50,44 @@ def get_user_input() -> Dict[str, Any]:
             break
         console.print("[yellow]⚠️  Event city cannot be empty. Please try again.[/yellow]")
 
-    # Tentative Date
-    while True:
-        date_input = Prompt.ask("📅 Tentative Date (YYYY-MM-DD)").strip()
-        try:
-            # Validate date format
-            datetime.strptime(date_input, '%Y-%m-%d')
-            event_details['tentative_date'] = date_input
-            break
-        except ValueError:
-            console.print("[yellow]⚠️  Invalid date format. Please use YYYY-MM-DD (e.g., 2025-09-20)[/yellow]")
+    # Event Date or Date Range
+    console.print("\n[cyan]Date Options:[/cyan]")
+    console.print("  1. Single date (one specific day)")
+    console.print("  2. Date range (flexible window)")
+
+    mode_choice = Prompt.ask("\n📅 Do you have a single date or a date range?", choices=["1", "2"], default="1")
+
+    if mode_choice == "2":
+        event_details['event_date_mode'] = 'range'
+        while True:
+            start_input = Prompt.ask("📅 Start Date (YYYY-MM-DD)").strip()
+            end_input = Prompt.ask("📅 End Date (YYYY-MM-DD)").strip()
+            try:
+                start_dt = datetime.strptime(start_input, '%Y-%m-%d')
+                end_dt = datetime.strptime(end_input, '%Y-%m-%d')
+                if start_dt > end_dt:
+                    console.print("[yellow]⚠️  Start date must be on or before end date.[/yellow]")
+                    continue
+                event_details['event_start_date'] = start_input
+                event_details['event_end_date'] = end_input
+                # For compatibility, use start date as tentative_date
+                event_details['tentative_date'] = start_input
+                event_details['event_date_display'] = f"between {start_input} and {end_input}"
+                break
+            except ValueError:
+                console.print("[yellow]⚠️  Invalid date format. Please use YYYY-MM-DD (e.g., 2025-09-20)[/yellow]")
+    else:
+        event_details['event_date_mode'] = 'single'
+        while True:
+            date_input = Prompt.ask("📅 Event Date (YYYY-MM-DD)").strip()
+            try:
+                # Validate date format
+                datetime.strptime(date_input, '%Y-%m-%d')
+                event_details['tentative_date'] = date_input
+                event_details['event_date_display'] = date_input
+                break
+            except ValueError:
+                console.print("[yellow]⚠️  Invalid date format. Please use YYYY-MM-DD (e.g., 2025-09-20)[/yellow]")
 
     # Expected Participants
     while True:
@@ -135,7 +163,7 @@ def get_user_input() -> Dict[str, Any]:
         f"""[cyan]Topic:[/cyan] {event_details['event_topic']}
 [cyan]Description:[/cyan] {event_details['event_description']}
 [cyan]City:[/cyan] {event_details['event_city']}
-[cyan]Date:[/cyan] {event_details['tentative_date']}
+[cyan]Date:[/cyan] {event_details.get('event_date_display', event_details.get('tentative_date'))}
 [cyan]Participants:[/cyan] {event_details['expected_participants']}
 [cyan]Budget:[/cyan] ${event_details['budget']:,}
 [cyan]Venue Type:[/cyan] {event_details['venue_type']}
@@ -180,36 +208,58 @@ def validate_event_details(event_details: Dict[str, Any]) -> None:
     logger.info("Event details validation passed")
 
 
-def initialize_crew() -> tuple[Crew, Agents, EventPlanner]:
-    """
-    Initialize and return the event planning crew with agents and tasks.
+def initialize_crew(mode: str = "basic") -> tuple[Crew, Agents, EventPlanner]:
+    """Initialize and return the event planning crew with agents and tasks.
+
+    Args:
+        mode: Logical crew configuration key. Supported values:
+            - "basic" (default): venue + logistics only
+            - "full": venue + logistics + marketing + vendor outreach
 
     Returns:
         Tuple containing the crew, agents instance, and tasks instance
     """
-    logger.info("Initializing Event Planning Crew")
+    normalized_mode = (mode or "basic").strip().lower()
+    logger.info("Initializing Event Planning Crew with mode=%s", normalized_mode)
 
     # Initialize agents and tasks
     agents = Agents()
     tasks = EventPlanner()
 
-    # Build agents - only venue and logistics
+    # Core agents/tasks
     venue_coordinator = agents.venue_cordinator_agent()
     logistic_manager = agents.logistic_manager_agent()
-
-    # Build tasks - only venue and logistics
     venue = tasks.venue_task
     logistics = tasks.logistics_task
 
-    # Assemble crew - simplified to venue and service providers only
-    crew = Crew(
-        agents=[venue_coordinator, logistic_manager],
-        tasks=[venue, logistics],
-        verbose=True,
-        memory=True,
-    )
+    if normalized_mode in {"full", "event_full", "extended"}:
+        # Include additional agents/tasks for marketing and vendor outreach
+        marketing_agent = agents.marketing_communication_agent()
+        vendor_agent = agents.vendor_outreach_coordinator_agent()
+        marketing = tasks.marketing_task
+        vendor_outreach = tasks.vendor_outreach_task
 
-    logger.info("Event Planning Crew initialized successfully (Venue + Services)")
+        crew = Crew(
+            agents=[venue_coordinator, logistic_manager, marketing_agent, vendor_agent],
+            tasks=[venue, logistics, marketing, vendor_outreach],
+            verbose=True,
+            memory=True,
+        )
+        logger.info(
+            "Event Planning Crew initialized in FULL mode (Venue + Logistics + Marketing + Vendors)"
+        )
+    else:
+        # Default/basic configuration: venue + logistics only
+        crew = Crew(
+            agents=[venue_coordinator, logistic_manager],
+            tasks=[venue, logistics],
+            verbose=True,
+            memory=True,
+        )
+        logger.info(
+            "Event Planning Crew initialized in BASIC mode (Venue + Logistics)"
+        )
+
     return crew, agents, tasks
 
 

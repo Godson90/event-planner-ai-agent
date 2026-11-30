@@ -1,252 +1,205 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Login - Event Planner AI</title>
-    <style>
-        * {
-            margin: 0;
-            padding: 0;
-            box-sizing: border-box;
-        }
-
-        body {
-            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-            min-height: 100vh;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            padding: 20px;
-        }
-
-        .login-container {
-            background: white;
-            border-radius: 16px;
-            padding: 40px;
-            box-shadow: 0 10px 40px rgba(0, 0, 0, 0.2);
-            width: 100%;
-            max-width: 400px;
-            animation: slideUp 0.4s ease-out;
-        }
-
-        @keyframes slideUp {
-            from {
-                opacity: 0;
-                transform: translateY(20px);
-            }
-            to {
-                opacity: 1;
-                transform: translateY(0);
-            }
-        }
-
-        .login-header {
-            text-align: center;
-            margin-bottom: 30px;
-        }
-
-        .login-header h1 {
-            font-size: 2rem;
-            color: #1f2937;
-            margin-bottom: 10px;
-        }
-
-        .login-header p {
-            color: #6b7280;
-            font-size: 0.95rem;
-        }
-
-        .form-group {
-            margin-bottom: 20px;
-        }
-
-        label {
-            display: block;
-            margin-bottom: 8px;
-            color: #1f2937;
-            font-weight: 500;
-        }
-
-        input[type="text"],
-        input[type="password"] {
-            width: 100%;
-            padding: 12px 16px;
-            border: 2px solid #e5e7eb;
-            border-radius: 8px;
-            font-size: 1rem;
-            font-family: inherit;
-            transition: all 0.3s ease;
-        }
-
-        input:focus {
-            outline: none;
-            border-color: #10b981;
-            box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.1);
-        }
-
-        .btn-login {
-            width: 100%;
-            padding: 14px;
-            background: #10b981;
-            color: white;
-            border: none;
-            border-radius: 8px;
-            font-size: 1.1rem;
-            font-weight: 600;
-            cursor: pointer;
-            transition: all 0.3s ease;
-            margin-top: 10px;
-        }
-
-        .btn-login:hover {
-            background: #059669;
-            transform: translateY(-2px);
-            box-shadow: 0 10px 20px rgba(16, 185, 129, 0.2);
-        }
-
-        .btn-login:active {
-            transform: translateY(0);
-        }
-
-        .btn-login:disabled {
-            opacity: 0.6;
-            cursor: not-allowed;
-            transform: none;
-        }
-
-        .error-message {
-            background: #fee2e2;
-            color: #dc2626;
-            padding: 12px;
-            border-radius: 8px;
-            margin-bottom: 20px;
-            display: none;
-        }
-
-        .footer-text {
-            text-align: center;
-            margin-top: 20px;
-            color: #6b7280;
-            font-size: 0.9rem;
-        }
-
-        .footer-text a {
-            color: #10b981;
-            text-decoration: none;
-            font-weight: 600;
-        }
-
-        .footer-text a:hover {
-            text-decoration: underline;
-        }
-
-        .logo {
-            font-size: 3rem;
-            text-align: center;
-            margin-bottom: 10px;
-        }
-    </style>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Login - Planora AI</title>
+  <meta name="description" content="Log in to Planora AI to create, refine, and manage event plans with your team.">
+  <link rel="icon" type="image/svg+xml" href="/static/planora-logo.svg">
+  <link rel="stylesheet" href="/static/auth-marketing.css">
 </head>
 <body>
-    <div class="login-container">
+  <main class="auth-page">
+    <section class="auth-shell" aria-label="Login panel">
+      <aside class="auth-aside" aria-label="Product summary">
+        <a class="am-brand" href="/" aria-label="Back to homepage">
+          <img src="/static/planora-logo.svg" alt="Planora AI logo">
+          <span>Modern planning workspace</span>
+        </a>
+        <h1>Plan and execute events with clarity and speed.</h1>
+        <p>Sign in to generate structured plans, compare options, and keep execution aligned across stakeholders.</p>
+        <ul class="auth-points">
+          <li>Generate complete event plans quickly</li>
+          <li>Refine details with follow-up intelligence</li>
+          <li>Support team access with SSO-ready sign-in</li>
+        </ul>
+      </aside>
+
+      <div class="login-container">
+        <div class="login-topbar">
+          <button class="theme-toggle" type="button" data-theme-toggle aria-pressed="false">Switch to Dark</button>
+        </div>
         <div class="login-header">
-            <div class="logo">🎉</div>
-            <h1>Event Planner AI</h1>
-            <p>Sign in to plan your events</p>
+          <div class="logo"><img src="/static/planora-logo.svg" alt="Planora AI logo"></div>
+          <h1>Welcome back</h1>
+          <p>Sign in to continue planning your events.</p>
         </div>
 
-        <div id="error-message" class="error-message"></div>
+        <div id="error-message" class="error-message" role="alert" aria-live="polite"></div>
 
-        <form id="login-form">
-            <div class="form-group">
-                <label for="username">Username</label>
-                <input
-                    type="text"
-                    id="username"
-                    name="username"
-                    placeholder="Enter your username"
-                    required
-                    autocomplete="username"
-                >
-            </div>
+        <form id="login-form" novalidate>
+          <div class="form-group">
+            <label for="username">Username</label>
+            <input
+              class="am-input"
+              type="text"
+              id="username"
+              name="username"
+              placeholder="Enter your username"
+              required
+              autocomplete="username"
+            >
+          </div>
 
-            <div class="form-group">
-                <label for="password">Password</label>
-                <input
-                    type="password"
-                    id="password"
-                    name="password"
-                    placeholder="Enter your password"
-                    required
-                    autocomplete="current-password"
-                >
-            </div>
+          <div class="form-group">
+            <label for="password">Password</label>
+            <input
+              class="am-input"
+              type="password"
+              id="password"
+              name="password"
+              placeholder="Enter your password"
+              required
+              autocomplete="current-password"
+            >
+          </div>
 
-            <button type="submit" class="btn-login" id="login-btn">
-                Sign In
-            </button>
+          <button type="submit" class="btn-login" id="login-btn">Sign In</button>
         </form>
 
-        <div class="footer-text">
-            <div style="margin-bottom: 8px;">
-                <a href="/forgot-password">Forgot your password?</a>
-            </div>
-            <div>
-                Don't have an account? <a href="/signup">Sign up</a>
-            </div>
+        <div class="sso-section">
+          <div class="sso-header">Or continue with</div>
+          <div class="sso-buttons">
+            <button type="button" class="sso-button" id="sso-google-btn" onclick="window.location.href='/login/sso/google'">
+              <span class="icon">
+                <img src="/static/Google_Favicon_2025.svg" alt="Google logo" class="sso-logo">
+              </span>
+              <span>Sign in with Google</span>
+            </button>
+            <button type="button" class="sso-button" id="sso-microsoft-btn" onclick="window.location.href='/login/sso/microsoft'">
+              <span class="icon">
+                <img src="/static/Microsoft_logo.svg" alt="Microsoft logo" class="sso-logo">
+              </span>
+              <span>Sign in with Microsoft</span>
+            </button>
+          </div>
+          <div class="sso-caption">Single sign-on is managed by your organization.</div>
         </div>
-    </div>
 
-    <script>
-        const loginForm = document.getElementById('login-form');
-        const loginBtn = document.getElementById('login-btn');
-        const errorMessage = document.getElementById('error-message');
+        <div class="footer-text">
+          <div style="margin-bottom: 8px;">
+            <a href="/forgot-password">Forgot your password?</a>
+          </div>
+          <div>
+            Don't have an account? <a href="/signup">Sign up</a>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
 
-        loginForm.addEventListener('submit', async (e) => {
-            e.preventDefault();
+  <script>
+    const loginForm = document.getElementById('login-form');
+    const loginBtn = document.getElementById('login-btn');
+    const errorMessage = document.getElementById('error-message');
+    const ssoSection = document.querySelector('.sso-section');
+    const ssoGoogleBtn = document.getElementById('sso-google-btn');
+    const ssoMicrosoftBtn = document.getElementById('sso-microsoft-btn');
+    const ssoCaptionEl = document.querySelector('.sso-caption');
 
-            const username = document.getElementById('username').value;
-            const password = document.getElementById('password').value;
+    async function initSsoSection() {
+      if (!ssoSection) return;
 
-            // Clear previous error
-            errorMessage.style.display = 'none';
+      try {
+        const response = await fetch('/api/auth/config');
+        if (!response.ok) {
+          ssoSection.style.display = 'none';
+          return;
+        }
+        const data = await response.json().catch(() => null);
+        if (!data || !data.success) {
+          ssoSection.style.display = 'none';
+          return;
+        }
 
-            // Disable button
-            loginBtn.disabled = true;
-            loginBtn.textContent = 'Signing in...';
+        const enabled = !!data.sso_enabled;
+        const providers = Array.isArray(data.enabled_providers) ? data.enabled_providers : [];
+        const caption = data.login_sso_caption || 'Single sign-on is managed by your organization.';
 
-            try {
-                const response = await fetch('/api/login', {
-                    method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/json',
-                    },
-                    body: JSON.stringify({ username, password })
-                });
+        if (!enabled || providers.length === 0) {
+          ssoSection.style.display = 'none';
+          return;
+        }
 
-                const data = await response.json();
+        if (ssoCaptionEl) {
+          ssoCaptionEl.textContent = caption;
+        }
 
-                if (response.ok && data && data.success) {
-                    // Redirect to main page
-                    window.location.href = '/';
-                } else {
-                    // Show error; do not expose detailed reasons beyond generic message
-                    const message = (data && data.error) || 'Invalid credentials';
-                    errorMessage.textContent = message;
-                    errorMessage.style.display = 'block';
-                    loginBtn.disabled = false;
-                    loginBtn.textContent = 'Sign In';
-                }
-            } catch (error) {
-                console.error('Login error:', error);
-                errorMessage.textContent = 'Connection error. Please try again.';
-                errorMessage.style.display = 'block';
-                loginBtn.disabled = false;
-                loginBtn.textContent = 'Sign In';
-            }
+        const hasGoogle = providers.includes('google');
+        const hasMicrosoft = providers.includes('microsoft');
+
+        if (ssoGoogleBtn) {
+          ssoGoogleBtn.style.display = hasGoogle ? 'flex' : 'none';
+        }
+        if (ssoMicrosoftBtn) {
+          ssoMicrosoftBtn.style.display = hasMicrosoft ? 'flex' : 'none';
+        }
+
+        if (!hasGoogle && !hasMicrosoft) {
+          ssoSection.style.display = 'none';
+        } else {
+          ssoSection.style.display = 'block';
+        }
+      } catch (err) {
+        console.error('Failed to load auth config:', err);
+        if (ssoSection) {
+          ssoSection.style.display = 'none';
+        }
+      }
+    }
+
+    initSsoSection();
+
+    loginForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+
+      const username = document.getElementById('username').value;
+      const password = document.getElementById('password').value;
+
+      errorMessage.style.display = 'none';
+
+      loginBtn.disabled = true;
+      loginBtn.textContent = 'Signing in...';
+
+      try {
+        const response = await fetch('/api/login', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ username, password })
         });
-    </script>
+
+        const data = await response.json().catch(() => null);
+
+        if (response.ok && data && data.success) {
+          window.location.href = '/';
+        } else {
+          const message = (data && data.error) || 'Invalid credentials';
+          errorMessage.textContent = message;
+          errorMessage.style.display = 'block';
+          loginBtn.disabled = false;
+          loginBtn.textContent = 'Sign In';
+        }
+      } catch (error) {
+        console.error('Login error:', error);
+        errorMessage.textContent = 'Connection error. Please try again.';
+        errorMessage.style.display = 'block';
+        loginBtn.disabled = false;
+        loginBtn.textContent = 'Sign In';
+      }
+    });
+  </script>
+  <script src="/static/theme-toggle.js"></script>
 </body>
 </html>

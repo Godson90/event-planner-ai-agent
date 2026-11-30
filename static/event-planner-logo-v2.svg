@@ -1,0 +1,35 @@
+<svg width="512" height="512" viewBox="0 0 512 512" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="title desc">
+  <title id="title">Planora AI Logo v2</title>
+  <desc id="desc">A modern event-planning logo with layered calendar and location mark.</desc>
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0F62FE"/>
+      <stop offset="100%" stop-color="#0EA5E9"/>
+    </linearGradient>
+    <linearGradient id="cardGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#F8FAFF"/>
+      <stop offset="100%" stop-color="#E8EEFF"/>
+    </linearGradient>
+    <filter id="softShadow" x="-30%" y="-30%" width="160%" height="160%">
+      <feDropShadow dx="0" dy="14" stdDeviation="12" flood-color="#0b2d70" flood-opacity="0.26"/>
+    </filter>
+  </defs>
+
+  <rect x="24" y="24" width="464" height="464" rx="112" fill="url(#bgGrad)"/>
+
+  <g filter="url(#softShadow)">
+    <rect x="122" y="126" width="268" height="268" rx="56" fill="url(#cardGrad)"/>
+    <rect x="122" y="126" width="268" height="64" rx="56" fill="#DCE6FF"/>
+
+    <rect x="164" y="108" width="22" height="42" rx="11" fill="#2D4F9D"/>
+    <rect x="326" y="108" width="22" height="42" rx="11" fill="#2D4F9D"/>
+
+    <rect x="164" y="222" width="72" height="16" rx="8" fill="#7FA6FF"/>
+    <rect x="164" y="254" width="112" height="16" rx="8" fill="#A4BEFF"/>
+    <rect x="164" y="286" width="82" height="16" rx="8" fill="#A4BEFF"/>
+
+    <path d="M300 278c0-30 24-54 54-54s54 24 54 54c0 38-54 88-54 88s-54-50-54-88z" fill="#0F62FE"/>
+    <circle cx="354" cy="278" r="22" fill="#FFFFFF"/>
+    <circle cx="354" cy="278" r="10" fill="#8CB0FF"/>
+  </g>
+</svg>
